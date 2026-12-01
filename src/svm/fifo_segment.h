@@ -55,8 +55,7 @@ typedef struct
   fifo_slice_private_t *slices; /**< private slice information */
   svm_msg_q_t *mqs;		/**< private vec of attached mqs */
   uword max_byte_index;		/**< max byte index for segment */
-  u32 sm_index;			/**< owner segment manager index */
-  u32 fs_index;			/**< fs index in sm pool */
+  u64 handle;			/**< vpp: segment's handle, also kept by its fifos */
   u8 n_slices;			/**< number of fifo segment slices */
   u8 flags;			/**< private fifo segment flags */
   u8 high_watermark;		/**< memory pressure watermark high */
@@ -67,7 +66,6 @@ typedef struct
 {
   fifo_segment_t *segments;	/**< pool of fifo segments */
   uword next_baseva;		/**< Where to put the next one */
-  u32 timeout_in_seconds;	/**< Time to wait during attach */
 } fifo_segment_main_t;
 
 typedef struct
@@ -324,8 +322,7 @@ u32 fifo_segment_num_free_chunks (fifo_segment_t * fs, u32 size);
 u8 fifo_segment_get_mem_usage (fifo_segment_t * fs);
 fifo_segment_mem_status_t fifo_segment_get_mem_status (fifo_segment_t * fs);
 
-void fifo_segment_main_init (fifo_segment_main_t * sm, u64 baseva,
-			     u32 timeout_in_seconds);
+void fifo_segment_main_init (fifo_segment_main_t *sm, u64 baseva);
 
 format_function_t format_fifo_segment;
 format_function_t format_fifo_segment_type;

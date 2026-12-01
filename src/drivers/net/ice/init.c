@@ -370,6 +370,22 @@ ice_init (vlib_main_t *vm, vnet_dev_t *dev)
 	  .rss = 1,
 	  .interrupt_mode = 1,
 	  .change_max_rx_frame_size = 1,
+	  .mac_filter = 1,
+	},
+	.rss_caps = {
+	  .classes = {
+	    [VNET_DEV_RSS_CLASS_IP4] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP4_TCP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP4_UDP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP4_SCTP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP6] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP6_TCP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP6_UDP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP6_SCTP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP4_IPIP_GRE] = VNET_DEV_RSS_CLASS_CAPS_ANY (ICE_RSS_TUNNEL_FIELDS, 1),
+	    [VNET_DEV_RSS_CLASS_IP6_IPIP_GRE] = VNET_DEV_RSS_CLASS_CAPS_ANY (ICE_RSS_TUNNEL_FIELDS, 1),
+	  },
+	  .functions = VNET_DEV_RSS_FUNCTION (TOEPLITZ) | VNET_DEV_RSS_FUNCTION (SYMMETRIC_TOEPLITZ),
 	},
 	.rx_offloads = {
 	  .ip4_cksum = 1,
@@ -387,7 +403,7 @@ ice_init (vlib_main_t *vm, vnet_dev_t *dev)
         .deinit = ice_port_deinit,
         .start = ice_port_start,
         .stop = ice_port_stop,
-        .format_status = format_ice_port_status,
+        .styled_format_status = styled_format_ice_port_status,
         .config_change = ice_port_cfg_change,
         .config_change_validate = ice_port_cfg_change_validate,
         .get_module_eeprom = ice_port_get_module_eeprom,
@@ -418,7 +434,7 @@ ice_init (vlib_main_t *vm, vnet_dev_t *dev)
       .ops = {
 	.alloc = ice_rx_queue_alloc,
 	.free = ice_rx_queue_free,
-	.format_info = format_ice_rx_queue_info,
+	.styled_format_info = styled_format_ice_rx_queue_info,
       },
     },
     .tx_queue = {
@@ -432,7 +448,7 @@ ice_init (vlib_main_t *vm, vnet_dev_t *dev)
       .ops = {
 	.alloc = ice_tx_queue_alloc,
 	.free = ice_tx_queue_free,
-	.format_info = format_ice_tx_queue_info,
+	.styled_format_info = styled_format_ice_tx_queue_info,
       },
     },
   };
@@ -511,7 +527,8 @@ VNET_DEV_REGISTER_DRIVER (ice) = {
       .deinit = ice_deinit,
       .free = ice_aq_free,
       .probe = ice_probe,
-      .format_info = format_ice_dev_info,
+      .styled_format_info = styled_format_ice_dev_info,
+      .styled_format_capabilities = styled_format_ice_dev_caps,
     },
   },
 };

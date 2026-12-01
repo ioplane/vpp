@@ -23,16 +23,15 @@ node_cmp (void *a1, void *a2)
 }
 
 static clib_error_t *
-show_node_graph (vlib_main_t * vm,
-		 unformat_input_t * input, vlib_cli_command_t * cmd)
+show_node_graph (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   vlib_node_main_t *nm = &vm->node_main;
   vlib_node_t *n;
-  u32 node_index;
+  u32 node_index = cli_index (ctx, "node");
 
   vlib_cli_output (vm, "%U\n", format_vlib_node_graph, nm, 0);
 
-  if (unformat (input, "%U", unformat_vlib_node, vm, &node_index))
+  if (node_index != ~0)
     {
       n = vlib_get_node (vm, node_index);
       vlib_cli_output (vm, "%U\n", format_vlib_node_graph, nm, n);
@@ -56,46 +55,36 @@ show_node_graph (vlib_main_t * vm,
 VLIB_CLI_COMMAND (show_node_graph_command, static) = {
   .path = "show vlib graph",
   .short_help = "Show packet processing node graph",
-  .function = show_node_graph,
+  .args = CLI_ARGS (CLI_VALUE ("node", cli_type_node, .flags = CLI_F_OPTIONAL,
+			       .help = "only this node")),
+  .handler = show_node_graph,
 };
 
 static clib_error_t *
-show_node_graphviz (vlib_main_t * vm,
-		    unformat_input_t * input, vlib_cli_command_t * cmd)
+show_node_graphviz (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   clib_error_t *error = 0;
   vlib_node_main_t *nm = &vm->node_main;
   vlib_node_t **nodes = nm->nodes;
   u8 *chroot_filename = 0;
-  int fd;
+  int fd = -1;
   uword *active = 0;
   u32 i, j;
-  unformat_input_t _line_input, *line_input = &_line_input;
-  u8 filter = 0, calls_filter = 0, vectors_filter = 0, both = 0;
+  u8 filter = cli_flag (ctx, "filter"), calls_filter = cli_flag (ctx, "calls");
+  u8 vectors_filter = cli_flag (ctx, "vectors"), both = 0;
+  cli_value_t *file = cli_get (ctx, "file");
 
-  fd = -1;
-  /* Get a line of input. */
-  if (unformat_user (input, unformat_line_input, line_input))
+  if (file)
     {
-      while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-	{
-	  if (unformat (line_input, "filter"))
-	    filter = 1;
-	  else if (unformat (line_input, "calls") && filter)
-	    calls_filter = 1;
-	  else if (unformat (line_input, "vectors") && filter)
-	    vectors_filter = 1;
-	  else if (unformat (line_input, "file %U", unformat_vlib_tmpfile,
-			     &chroot_filename))
-	    {
-	      fd = open ((char *) chroot_filename,
-			 O_CREAT | O_TRUNC | O_WRONLY, 0664);
-	    }
-	  else
-	    return clib_error_return (0, "unknown input `%U'",
-				      format_unformat_error, input);
-	}
-      unformat_free (line_input);
+      unformat_input_t in;
+
+      unformat_init_vector (&in, vec_dup (file->str));
+      if (!unformat (&in, "%U", unformat_vlib_tmpfile, &chroot_filename))
+	error = clib_error_return (0, "illegal characters in filename '%v'", file->str);
+      unformat_free (&in);
+      if (error)
+	return error;
+      fd = open ((char *) chroot_filename, O_CREAT | O_TRUNC | O_WRONLY, 0664);
     }
 
   /*both is set to true if calls_filter and vectors_filter are, or neither */
@@ -222,10 +211,7 @@ show_node_graphviz (vlib_main_t * vm,
 		    {
 		      u64 color = ((p - 1) / (32 * c)) + 1;
 		      color = clib_min (color, 8);
-		      format__ (
-			vm, fd,
-			" fillcolor=%u style=filled colorscheme=ylorrd8",
-			color);
+		      format__ (vm, fd, " fillcolor=%llu style=filled colorscheme=ylorrd8", color);
 		    }
 		}
 	      format__ (vm, fd, "]\n");
@@ -293,7 +279,12 @@ show_node_graphviz (vlib_main_t * vm,
 VLIB_CLI_COMMAND (show_node_graphviz_command, static) = {
   .path = "show vlib graphviz",
   .short_help = "Dump packet processing node graph as a graphviz dotfile",
-  .function = show_node_graphviz,
+  .args = CLI_ARGS (CLI_GROUP ("filter", "show only the nodes with calls or vectors",
+			       CLI_FLAG ("calls", .help = "nodes with calls"),
+			       CLI_FLAG ("vectors", .help = "nodes with vectors")),
+		    CLI_OPT_KEYWORD ("file", cli_type_string,
+				     .help = "write the dot file to /tmp/<file>")),
+  .handler = show_node_graphviz,
   .is_mp_safe = 1,
 };
 
@@ -308,7 +299,7 @@ format_vlib_node_state (u8 * s, va_list * va)
   if (n->type == VLIB_NODE_TYPE_PROCESS)
     {
       char *state_str[] = {
-#define _(n, s) [VLIB_PROCESS_STATE_##n] = #s,
+#define _(n, s) [VLIB_PROCESS_STATE_##n] = s,
 	foreach_vlib_process_state
       };
       vlib_process_t *p = vlib_get_process_from_node (vm, n);
@@ -434,24 +425,140 @@ format_vlib_node_stats (u8 * s, va_list * va)
   return s;
 }
 
+static const cli_column_t runtime_columns_clocks[] = {
+  { "thread", "Thread" },
+  { "name", "Name" },
+  { "state", "State" },
+  { "calls", "Calls" },
+  { "vectors", "Vectors" },
+  { "suspends", "Suspends" },
+  { "packet_cost", "Packet-Clocks" },
+  { "vectors_per_call", "Vectors/Call" },
+  {},
+};
+
+static const cli_column_t runtime_columns_time[] = {
+  { "thread", "Thread" },
+  { "name", "Name" },
+  { "state", "State" },
+  { "calls", "Calls" },
+  { "vectors", "Vectors" },
+  { "suspends", "Suspends" },
+  { "packet_cost", "Packet-Time" },
+  { "vectors_per_call", "Vectors/Call" },
+  {},
+};
+
+static const cli_column_t runtime_columns_max_clocks[] = {
+  { "thread", "Thread" },
+  { "name", "Name" },
+  { "max_node_clocks", "Max Node Clocks" },
+  { "vectors_at_max", "Vectors at Max" },
+  { "max_clocks", "Max Clocks" },
+  { "packet_cost", "Avg Clocks" },
+  { "vectors_per_call", "Avg Vectors/Call" },
+  {},
+};
+
+static const cli_column_t runtime_columns_max_time[] = {
+  { "thread", "Thread" },
+  { "name", "Name" },
+  { "max_node_clocks", "Max Node Clocks" },
+  { "vectors_at_max", "Vectors at Max" },
+  { "max_clocks", "Max Clocks" },
+  { "packet_cost", "Avg Time (ns)" },
+  { "vectors_per_call", "Avg Vectors/Call" },
+  {},
+};
+
+static const cli_column_t runtime_summary_columns[] = {
+  { "thread", "Thread" },
+  { "time", "Time" },
+  { "internal_vector_rate", "Internal Vector Rate" },
+  { "loops_per_second", "Loops/sec" },
+  { "vector_rate_in", "Rate In" },
+  { "vector_rate_out", "Rate Out" },
+  { "vector_rate_drop", "Rate Drop" },
+  { "vector_rate_punt", "Rate Punt" },
+  {},
+};
+
+static const cli_column_t *
+runtime_columns (int max, int use_time)
+{
+  if (max)
+    return use_time ? runtime_columns_max_time : runtime_columns_max_clocks;
+  return use_time ? runtime_columns_time : runtime_columns_clocks;
+}
+
+static void
+json_add_node_runtime (clib_json_text_t *j, vlib_main_t *vm, u32 thread, vlib_node_t *n,
+		       int use_time)
+{
+  u64 l = n->stats_total.clocks - n->stats_last_clear.clocks;
+  u64 c = n->stats_total.calls - n->stats_last_clear.calls;
+  u64 p = n->stats_total.vectors - n->stats_last_clear.vectors;
+  u64 d = n->stats_total.suspends - n->stats_last_clear.suspends;
+  f64 cost = 0, max_per_vector = 0;
+
+  if (use_time)
+    l *= 1e9 * vm->clib_time.seconds_per_clock;
+
+  if (p > 0)
+    cost = (f64) l / (f64) p;
+  else if (c > 0)
+    cost = (f64) l / (f64) c;
+  else if (d > 0)
+    cost = (f64) l / (f64) d;
+
+  if (n->stats_total.max_clock_n)
+    max_per_vector = (f64) n->stats_total.max_clock / (f64) n->stats_total.max_clock_n;
+
+  clib_json_add_object (j, 0);
+  clib_json_add_number (j, "thread", thread);
+  clib_json_add_string (j, "name", "%v", n->name);
+  clib_json_add_string (j, "state", "%U", format_vlib_node_state, vm, n);
+  clib_json_add_number (j, "calls", c);
+  clib_json_add_number (j, "vectors", p);
+  clib_json_add_number (j, "suspends", d);
+  clib_json_add_number (j, "packet_cost", cost);
+  clib_json_add_number (j, "vectors_per_call", c ? (f64) p / (f64) c : 0);
+  clib_json_add_number (j, "max_node_clocks", n->stats_total.max_clock);
+  clib_json_add_number (j, "vectors_at_max", n->stats_total.max_clock_n);
+  clib_json_add_number (j, "max_clocks", max_per_vector);
+  clib_json_parent (j);
+}
+
 static clib_error_t *
-show_node_runtime (vlib_main_t * vm,
-		   unformat_input_t * input, vlib_cli_command_t * cmd)
+show_node_runtime (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   vlib_node_main_t *nm = &vm->node_main;
   vlib_node_t *n;
   f64 time_now;
-  u32 node_index;
+  u32 node_index = cli_index (ctx, "node");
   vlib_node_t ***node_dups = 0;
   f64 *internal_node_vector_rates = 0;
 
   time_now = vlib_time_now (vm);
 
-  if (unformat (input, "%U", unformat_vlib_node, vm, &node_index))
+  if (node_index != ~0)
     {
       n = vlib_get_node (vm, node_index);
       vlib_node_sync_stats (vm, n);
-      vlib_cli_output (vm, "%U\n", format_vlib_node_stats, vm, 0, 0, 0);
+
+      if (cli_is_structured (ctx))
+	{
+	  clib_json_text_t j;
+
+	  clib_json_init (&j);
+	  clib_json_add_array (&j, 0);
+	  json_add_node_runtime (&j, vm, vm->thread_index, n, cli_flag (ctx, "time"));
+	  clib_json_parent (&j);
+	  return cli_emit_table (ctx, &j,
+				 runtime_columns (cli_flag (ctx, "max"), cli_flag (ctx, "time")));
+	}
+
+      vlib_cli_output (vm, "%U\n", format_vlib_node_stats, vm, NULL, 0, 0);
       vlib_cli_output (vm, "%U\n", format_vlib_node_stats, vm, n, 0, 0);
     }
   else
@@ -461,24 +568,11 @@ show_node_runtime (vlib_main_t * vm,
       f64 dt;
       u64 n_input, n_output, n_drop, n_punt;
       u64 n_clocks, l, v, c, d;
-      int brief = 1;
-      int summary = 0;
-      int max = 0;
-      int use_time = 0;
+      int brief = !cli_flag (ctx, "verbose");
+      int summary = cli_flag (ctx, "summary");
+      int max = cli_flag (ctx, "max");
+      int use_time = cli_flag (ctx, "time");
       vlib_main_t **stat_vms = 0, *stat_vm;
-
-      if (unformat (input, "time") || unformat (input, "t"))
-	use_time = 1;
-      /* Suppress nodes with zero calls since last clear */
-      if (unformat (input, "brief") || unformat (input, "b"))
-	brief = 1;
-      if (unformat (input, "verbose") || unformat (input, "v"))
-	brief = 0;
-      if (unformat (input, "max") || unformat (input, "m"))
-	max = 1;
-      if (unformat (input, "summary") || unformat (input, "sum")
-	  || unformat (input, "su"))
-	summary = 1;
 
       for (i = 0; i < vlib_get_n_threads (); i++)
 	{
@@ -512,6 +606,72 @@ show_node_runtime (vlib_main_t * vm,
 	}
       vlib_worker_thread_barrier_release (vm);
 
+      if (cli_is_structured (ctx))
+	{
+	  clib_json_text_t jt;
+
+	  clib_json_init (&jt);
+	  clib_json_add_array (&jt, 0);
+
+	  for (j = 0; j < vec_len (stat_vms); j++)
+	    {
+	      stat_vm = stat_vms[j];
+	      nm = &stat_vm->node_main;
+	      nodes = node_dups[j];
+	      vec_sort_with_function (nodes, node_cmp);
+
+	      if (summary)
+		{
+		  n_input = n_output = n_drop = n_punt = 0;
+		  for (i = 0; i < vec_len (nodes); i++)
+		    {
+		      n = nodes[i];
+		      v = n->stats_total.vectors - n->stats_last_clear.vectors;
+
+		      if (n->type == VLIB_NODE_TYPE_INPUT)
+			n_input += v;
+		      else if (n->type == VLIB_NODE_TYPE_INTERNAL)
+			{
+			  n_output += (n->flags & VLIB_NODE_FLAG_IS_OUTPUT) ? v : 0;
+			  n_drop += (n->flags & VLIB_NODE_FLAG_IS_DROP) ? v : 0;
+			  n_punt += (n->flags & VLIB_NODE_FLAG_IS_PUNT) ? v : 0;
+			  n_input += (n->flags & VLIB_NODE_FLAG_IS_HANDOFF) ? v : 0;
+			}
+		    }
+
+		  dt = time_now - nm->time_last_runtime_stats_clear;
+		  clib_json_add_object (&jt, 0);
+		  clib_json_add_number (&jt, "thread", j);
+		  clib_json_add_number (&jt, "time", dt);
+		  clib_json_add_number (&jt, "internal_vector_rate", internal_node_vector_rates[j]);
+		  clib_json_add_number (&jt, "loops_per_second", stat_vm->loops_per_second);
+		  clib_json_add_number (&jt, "vector_rate_in", (f64) n_input / dt);
+		  clib_json_add_number (&jt, "vector_rate_out", (f64) n_output / dt);
+		  clib_json_add_number (&jt, "vector_rate_drop", (f64) n_drop / dt);
+		  clib_json_add_number (&jt, "vector_rate_punt", (f64) n_punt / dt);
+		  clib_json_parent (&jt);
+		  continue;
+		}
+
+	      for (i = 0; i < vec_len (nodes); i++)
+		{
+		  c = nodes[i]->stats_total.calls - nodes[i]->stats_last_clear.calls;
+		  d = nodes[i]->stats_total.suspends - nodes[i]->stats_last_clear.suspends;
+		  if (c || d || !brief)
+		    json_add_node_runtime (&jt, stat_vm, j, nodes[i], use_time);
+		}
+	    }
+	  clib_json_parent (&jt);
+
+	  for (j = 0; j < vec_len (stat_vms); j++)
+	    vec_free (node_dups[j]);
+	  vec_free (stat_vms);
+	  vec_free (node_dups);
+	  vec_free (internal_node_vector_rates);
+
+	  return cli_emit_table (
+	    ctx, &jt, summary ? runtime_summary_columns : runtime_columns (max, use_time));
+	}
 
       for (j = 0; j < vec_len (stat_vms); j++)
 	{
@@ -556,10 +716,9 @@ show_node_runtime (vlib_main_t * vm,
 		vlib_cli_output (vm, "---------------");
 
 	      if (w->cpu_id > -1)
-		vlib_cli_output (vm, "Thread %d %s (lcore %u)", j, w->name,
-				 w->cpu_id);
+		vlib_cli_output (vm, "Thread %wd %s (lcore %u)", j, w->name, w->cpu_id);
 	      else
-		vlib_cli_output (vm, "Thread %d %s", j, w->name);
+		vlib_cli_output (vm, "Thread %wd %s", j, w->name);
 	    }
 
 	  dt = time_now - nm->time_last_runtime_stats_clear;
@@ -574,8 +733,7 @@ show_node_runtime (vlib_main_t * vm,
 
 	  if (summary == 0)
 	    {
-	      vlib_cli_output (vm, "%U", format_vlib_node_stats, stat_vm, 0,
-			       max, use_time);
+	      vlib_cli_output (vm, "%U", format_vlib_node_stats, stat_vm, NULL, max, use_time);
 	      for (i = 0; i < vec_len (nodes); i++)
 		{
 		  c =
@@ -603,14 +761,21 @@ show_node_runtime (vlib_main_t * vm,
 
 VLIB_CLI_COMMAND (show_node_runtime_command, static) = {
   .path = "show runtime",
-  .short_help = "show runtime [time] [verbose] [max] [summary]",
-  .function = show_node_runtime,
+  .short_help = "Show the runtime statistics of the nodes",
+  .args =
+    CLI_ARGS (CLI_VALUE ("node", cli_type_node, .flags = CLI_F_OPTIONAL, .help = "only this node"),
+	      CLI_FLAG ("time", .alias = "t", .help = "show the time instead of the clocks"),
+	      CLI_FLAG ("brief", .alias = "b", .help = "hide the nodes without calls (default)"),
+	      CLI_FLAG ("verbose", .alias = "v", .help = "show the nodes without calls too"),
+	      CLI_FLAG ("max", .alias = "m", .help = "show the maximum instead of the average"),
+	      CLI_FLAG ("summary", .alias = "sum", .help = "show only the summary")),
+  .handler = show_node_runtime,
   .is_mp_safe = 1,
+  .is_structured = 1,
 };
 
 static clib_error_t *
-clear_node_runtime (vlib_main_t * vm,
-		    unformat_input_t * input, vlib_cli_command_t * cmd)
+clear_node_runtime (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   vlib_node_main_t *nm;
   vlib_node_t *n;
@@ -657,50 +822,23 @@ clear_node_runtime (vlib_main_t * vm,
 VLIB_CLI_COMMAND (clear_node_runtime_command, static) = {
   .path = "clear runtime",
   .short_help = "Clear packet processing runtime statistics",
-  .function = clear_node_runtime,
+  .handler = clear_node_runtime,
 };
 
 static clib_error_t *
-show_node (vlib_main_t * vm, unformat_input_t * input,
-	   vlib_cli_command_t * cmd)
+show_node (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  clib_error_t *error = 0;
   vlib_node_main_t *nm = &vm->node_main;
   vlib_node_t *n;
   u8 *s = 0, *s2 = 0;
-  u32 i, node_index = ~0, verbose = 0;
+  u32 i, node_index = ~0, verbose = cli_flag (ctx, "verbose");
   char *type_str;
-  u8 valid_node_name = 0;
   u64 cl, ca, v;
 
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "index %u", &node_index))
-	;
-      else if (unformat (line_input, "verbose"))
-	verbose = 1;
-      else
-	if (unformat (line_input, "%U", unformat_vlib_node, vm, &node_index))
-	valid_node_name = 1;
-      else if (!valid_node_name)
-	error = clib_error_return (0, "unknown node name: '%U'",
-				   format_unformat_error, line_input);
-      else
-	error = clib_error_return (0, "unknown input '%U'",
-				   format_unformat_error, line_input);
-
-      if (error)
-	break;
-    }
-
-  unformat_free (line_input);
-
-  if (error)
-    return error;
+  if (cli_flag (ctx, "index"))
+    node_index = cli_u64 (ctx, "index", ~0);
+  else
+    node_index = cli_index (ctx, "node");
 
   if (node_index >= vec_len (vm->node_main.nodes))
     return clib_error_return (0, "please specify valid node");
@@ -811,7 +949,7 @@ show_node (vlib_main_t * vm, unformat_input_t * input,
       ca = n->stats_total.calls - n->stats_last_clear.calls;
       v = n->stats_total.vectors - n->stats_last_clear.vectors;
 
-      s = format (s, "%=8u %=12lu %=12lu %=12lu %=12u %=12u\n", i, ca, cl, v,
+      s = format (s, "%=8u %=12lu %=12lu %=12lu %=12llu %=12llu\n", i, ca, cl, v,
 		  n->stats_total.max_clock, n->stats_total.max_clock_n);
     }
 
@@ -825,32 +963,29 @@ done:
 
 VLIB_CLI_COMMAND (show_node_command, static) = {
   .path = "show node",
-  .short_help = "show node [index] <node-name | node-index>",
-  .function = show_node,
+  .short_help = "Show a node",
+  .args = CLI_ARGS (CLI_ONEOF ("which", 0, CLI_VALUE ("node", cli_type_node, .help = "node name"),
+			       CLI_KEYWORD ("index", cli_type_u32, .help = "node index")),
+		    CLI_FLAG ("verbose", .help = "more details")),
+  .handler = show_node,
 };
 
 static clib_error_t *
-set_node_fn(vlib_main_t * vm, unformat_input_t * input, vlib_cli_command_t * cmd)
+set_node_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  u32 node_index, march_variant;
+  u32 node_index = cli_index (ctx, "node"), march_variant;
+  unformat_input_t in;
   vlib_node_t *n;
   clib_error_t *err = 0;
+  int ok;
 
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  if (!unformat (line_input, "%U", unformat_vlib_node, vm, &node_index))
-    {
-      err = clib_error_return (0, "please specify valid node name");
-      goto done;
-    }
-
-  if (!unformat (line_input, "%U", unformat_vlib_node_variant, &march_variant))
-    {
-      err = clib_error_return (0, "please specify node function variant");
-      goto done;
-    }
+  unformat_init_vector (&in, vec_dup (cli_get (ctx, "variant")->str));
+  ok = unformat (&in, "%U", unformat_vlib_node_variant, &march_variant) &&
+       unformat_check_input (&in) == UNFORMAT_END_OF_INPUT;
+  unformat_free (&in);
+  if (!ok)
+    return clib_error_return (0, "unknown node function variant '%v'",
+			      cli_get (ctx, "variant")->str);
 
   n = vlib_get_node (vm, node_index);
 
@@ -871,14 +1006,15 @@ set_node_fn(vlib_main_t * vm, unformat_input_t * input, vlib_cli_command_t * cmd
 
 
 done:
-  unformat_free (line_input);
   return err;
 }
 
 VLIB_CLI_COMMAND (set_node_fn_command, static) = {
   .path = "set node function",
-  .short_help = "set node function <node-name> <variant-name>",
-  .function = set_node_fn,
+  .short_help = "Set the function variant of a node",
+  .args = CLI_ARGS (CLI_VALUE ("node", cli_type_node),
+		    CLI_VALUE ("variant", cli_type_string, .help = "name of the function variant")),
+  .handler = set_node_fn,
 };
 
 /* Dummy function to get us linked in. */

@@ -182,7 +182,12 @@ find_plugin_load_order_constraints (plugin_main_t *pm, plugin_info_t *pi, int fr
       data = elf_get_section_contents (&em, section->index, 1);
       r2 = (vlib_plugin_r2_t *) data;
 
-      elf_get_section_by_name (&em, ".data", &data_section);
+      error = elf_get_section_by_name (&em, ".data", &data_section);
+      if (error)
+	{
+	  clib_error_report (error);
+	  goto error;
+	}
 
       // Find first symbol in .vlib_plugin_r2 section.
       vec_foreach (st, em.symbol_tables)
@@ -247,7 +252,12 @@ find_plugin_load_order_constraints (plugin_main_t *pm, plugin_info_t *pi, int fr
        * It turns out that the load-constraint string land
        * in the ".rodata" section
        */
-      elf_get_section_by_name (&em, ".rodata", &rodata_section);
+      error = elf_get_section_by_name (&em, ".rodata", &rodata_section);
+      if (error)
+	{
+	  clib_error_report (error);
+	  goto error;
+	}
       rodata_segment_offset = rodata_section->header.exec_address;
 
       if (pm->plugins_default_disable)
@@ -405,7 +415,12 @@ load_one_plugin (plugin_main_t * pm, plugin_info_t * pi, int from_early_init)
       data = elf_get_section_contents (&em, section->index, 1);
       r2 = (vlib_plugin_r2_t *) data;
 
-      elf_get_section_by_name (&em, ".data", &data_section);
+      error = elf_get_section_by_name (&em, ".data", &data_section);
+      if (error)
+	{
+	  clib_error_report (error);
+	  goto error;
+	}
 
       // Find first symbol in .vlib_plugin_r2 section.
       vec_foreach (st, em.symbol_tables)
@@ -602,6 +617,7 @@ process_reg:
 	      u8 *err = format (0, "%s: %U%c", pi->name,
 				format_clib_error, error, 0);
 	      PLUGIN_LOG_ERR ((char *) err);
+	      vec_free (err);
 	      clib_error_free (error);
 	      dlclose (pi->handle);
 	      pi->handle = 0;
@@ -762,7 +778,7 @@ vlib_load_new_plugins (plugin_main_t * pm, int from_early_init)
 	  filename = format (0, "%s/%s%c", plugin_path[i], entry->d_name, 0);
 
 	  /* Only accept .so */
-	  char *ext = strrchr ((const char *) filename, '.');
+	  const char *ext = strrchr ((const char *) filename, '.');
 	  /* unreadable */
 	  if (!ext || (strcmp (ext, ".so") != 0) ||
 	      stat ((char *) filename, &statb) < 0)
@@ -1065,31 +1081,14 @@ vlib_plugin_early_init (vlib_main_t * vm)
   return vlib_load_new_plugins (pm, 1 /* from_early_init */ );
 }
 
-u8 *
-vlib_get_vat_plugin_path (void)
-{
-  plugin_main_t *pm = &vlib_plugin_main;
-  return (pm->vat_plugin_path);
-}
-
-u8 *
-vlib_get_vat_plugin_name_filter (void)
-{
-  plugin_main_t *pm = &vlib_plugin_main;
-  return (pm->vat_plugin_name_filter);
-}
-
 static clib_error_t *
-vlib_plugins_show_cmd_fn (vlib_main_t * vm,
-			  unformat_input_t * input, vlib_cli_command_t * cmd)
+vlib_plugins_show_cmd_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   plugin_main_t *pm = &vlib_plugin_main;
   u8 *s = 0;
   int index = 1;
   plugin_info_t *pi;
-  int verbose = 0;
-
-  (void) unformat (input, "verbose %=", &verbose, 1);
+  int verbose = cli_flag (ctx, "verbose");
 
   s = format (s, " Plugin path is: %s, plugins shown in load order\n\n", pm->plugin_path);
   s = format (s, "     %-41s%-33s%s\n", "Plugin", "Version", "Description");
@@ -1108,11 +1107,11 @@ vlib_plugins_show_cmd_fn (vlib_main_t * vm,
   return 0;
 }
 
-VLIB_CLI_COMMAND (plugins_show_cmd, static) =
-{
+VLIB_CLI_COMMAND (plugins_show_cmd, static) = {
   .path = "show plugins",
-  .short_help = "show loaded plugins",
-  .function = vlib_plugins_show_cmd_fn,
+  .short_help = "Show the loaded plugins",
+  .args = CLI_ARGS (CLI_FLAG ("verbose", .help = "show the load order constraints")),
+  .handler = vlib_plugins_show_cmd_fn,
 };
 
 static clib_error_t *
@@ -1214,10 +1213,6 @@ done:
 	pm->plugin_path_add = s;
       else if (unformat (input, "name-filter %s", &s))
 	pm->plugin_name_filter = s;
-      else if (unformat (input, "vat-path %s", &s))
-	pm->vat_plugin_path = s;
-      else if (unformat (input, "vat-name-filter %s", &s))
-	pm->vat_plugin_name_filter = s;
       else if (unformat (input, "plugin default %U",
 			 unformat_vlib_cli_sub_input, &sub_input))
 	{

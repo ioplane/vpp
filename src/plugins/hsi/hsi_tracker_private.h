@@ -25,6 +25,7 @@ typedef enum hsi_tracker_flags_
   HSI_TRACKER_F_FIN_ACKED = 1 << 2,
   HSI_TRACKER_F_PEER_FIN_PENDING = 1 << 3,
   HSI_TRACKER_F_FIN_WAIT = 1 << 4,
+  HSI_TRACKER_F_HALF_CLOSED = 1 << 5,
 } hsi_tracker_flags_t;
 
 #define HSI_TRACKER_F_FIN_DONE (HSI_TRACKER_F_FIN_RCVD | HSI_TRACKER_F_FIN_ACKED)
@@ -57,6 +58,14 @@ typedef struct hsi_tcp_tracker_
   u8 pad_[3];
   u32 next_node_opaque;
   u32 peer_next_node_opaque;
+  /* Idle timer of the pair, only on the side with the lower session handle */
+  u32 idle_timer;
+  /* On the cache line the data path uses, which checks it for every packet */
+  u32 idle_timeout;
+  /* First fin seen, pair is cleaned up if not closed a timeout later */
+  f64 half_close_start;
+  /* Last packet forwarded, only kept if the pair has an idle timeout */
+  f64 last_active;
 } hsi_tcp_tracker_t;
 
 #define HSI_TCP_TRACKER_OFFSET STRUCT_OFFSET_OF (tcp_connection_t, rcv_dupacks)
@@ -140,7 +149,6 @@ typedef enum hsi_tcp_drain_flags_
 {
   HSI_TCP_DRAIN_F_RX_OOO = 1 << 0,
   HSI_TCP_DRAIN_F_STALLED = 1 << 1,
-  HSI_TCP_DRAIN_F_WND_CLAMPED = 1 << 2,
   HSI_TCP_DRAIN_F_ABORT_SENT = 1 << 3,
   HSI_TCP_DRAIN_F_COMMIT_SENT = 1 << 4,
   HSI_TCP_DRAIN_F_HSI_CLOSED = 1 << 5,
@@ -167,6 +175,7 @@ typedef enum hsi_tcp_cleanup_reason_
 {
   HSI_TCP_CLEANUP_REASON_FIN,
   HSI_TCP_CLEANUP_REASON_RST,
+  HSI_TCP_CLEANUP_REASON_IDLE,
 } hsi_tcp_cleanup_reason_t;
 
 struct hsi_tcp_drain_
@@ -184,11 +193,12 @@ struct hsi_tcp_drain_
   u32 snd_una;
   u32 snd_nxt;
   u32 rx_fifo_size; /**< rx fifo size before clamping it */
-  u32 rcv_wnd;	    /**< window advertised before clamping it */
   u32 cached_bytes;
   u32 *cached_buffers;
   hsi_tcp_drain_flags_t flags;
   hsi_tcp_drain_state_t state;
+  /** Pair's idle timeout. Across workers, only the committer's is set */
+  u32 idle_timeout;
   /** Committer only, snapshot the peer reported once drained */
   hsi_tcp_track_snapshot_t peer_snapshot;
 };
@@ -306,6 +316,10 @@ struct hsi_msg_
 };
 
 void hsi_mq_send (clib_thread_index_t thread_index, hsi_msg_t *msg);
+void hsi_timer_schedule (clib_thread_index_t thread_index, f64 when);
+u32 hsi_wheel_arm (clib_thread_index_t thread_index, hsi_wheel_timer_t timer, u32 index,
+		   f64 interval, f64 now);
+void hsi_wheel_disarm (clib_thread_index_t thread_index, u32 *handle);
 
 static_always_inline void
 hsi_mq_send_handle (clib_thread_index_t thread_index, hsi_msg_type_t type,
@@ -655,7 +669,7 @@ hsi_session_peer_get_if_valid (session_handle_tu_t sh)
 }
 
 int hsi_track_sessions_compatible (session_t *s, session_t *peer_s);
-int hsi_track_tcp (session_t *s, session_t *peer_s, hsi_track_flags_t flags);
+int hsi_track_tcp (session_t *s, session_t *peer_s, hsi_track_flags_t flags, u32 idle_timeout);
 int hsi_track_udp (session_t *s, session_t *peer_s, hsi_track_flags_t flags);
 
 void hsi_session_cleanup_fifos (session_t *s);

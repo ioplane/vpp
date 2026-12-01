@@ -77,6 +77,67 @@ app_worker_del_all_events (app_worker_t *app_wrk)
     }
 }
 
+static void
+app_worker_send_worker_update_reply (app_worker_t *app_wrk, session_handle_t sh)
+{
+  session_worker_update_reply_msg_t m = { .handle = sh };
+  session_t *s;
+
+  /* Session went away after the update */
+  if (!(s = session_get_from_handle_if_valid (sh)))
+    return;
+
+  if (s->rx_fifo)
+    m.rx_fifo = fifo_segment_fifo_offset (s->rx_fifo);
+  if (s->tx_fifo)
+    m.tx_fifo = fifo_segment_fifo_offset (s->tx_fifo);
+  m.segment_handle = session_segment_handle (s);
+
+  app_wrk_send_ctrl_evt (app_wrk, SESSION_CTRL_EVT_WORKER_UPDATE_REPLY, &m, sizeof (m));
+}
+
+/* Sends the app worker's queued segment adds, popped only under the mq lock. Returns 0 if all are
+ * sent, 1 if the ctrl ring is full and -1 if sending fails */
+static int
+app_worker_send_seg_adds (app_worker_t *app_wrk, application_t *app, svm_msg_q_t *mq)
+{
+  u64 segment_handle;
+
+  while (clib_atomic_load_relax_n (&app_wrk->n_seg_adds))
+    {
+      clib_spinlock_lock (&app_wrk->seg_adds_lock);
+      segment_handle = *clib_fifo_head (app_wrk->seg_adds);
+      /* Canceled adds (invalid handles) are only discarded, so they need no room */
+      if (segment_handle != SESSION_INVALID_HANDLE &&
+	  svm_msg_q_or_ring_is_full (mq, SESSION_MQ_CTRL_EVT_RING))
+	{
+	  clib_spinlock_unlock (&app_wrk->seg_adds_lock);
+	  return 1;
+	}
+      clib_fifo_advance_head (app_wrk->seg_adds, 1);
+      clib_atomic_fetch_sub_relax (&app_wrk->n_seg_adds, 1);
+      clib_spinlock_unlock (&app_wrk->seg_adds_lock);
+      if (segment_handle == SESSION_INVALID_HANDLE)
+	continue;
+      if (app->cb_fns.add_segment_callback (app_wrk->wrk_index, segment_handle))
+	return -1;
+    }
+  return 0;
+}
+
+/*
+ * Failed ctrl evt delivery is fatal, so force detach the app. Unlock the mq first, as the app is
+ * freed with it locked otherwise, and a locked robust mutex that's freed corrupts the thread's
+ * robust list
+ */
+static void
+app_worker_flush_force_detach (application_t *app, svm_msg_q_t *mq, u8 is_builtin)
+{
+  if (!is_builtin)
+    svm_msg_q_unlock (mq);
+  application_force_detach (app);
+}
+
 always_inline int
 app_worker_flush_events_inline (app_worker_t *app_wrk,
 				clib_thread_index_t thread_index,
@@ -86,12 +147,12 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
   svm_msg_q_t *mq = app_wrk->event_queue;
   u8 ring_index, mq_is_cong;
   session_state_t old_state;
-  session_event_t *evt;
-  u32 n_evts = 128, i;
+  session_event_t _evt, *evt = &_evt;
+  u32 n_evts, i;
   session_t *s;
   int rv;
 
-  n_evts = clib_min (n_evts, clib_fifo_elts (app_wrk->wrk_evts[thread_index]));
+  n_evts = clib_min (session_main.max_app_events, clib_fifo_elts (app_wrk->wrk_evts[thread_index]));
 
   if (!is_builtin)
     {
@@ -101,11 +162,33 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	  app_worker_set_mq_wrk_congested (app_wrk, thread_index);
 	  return 0;
 	}
+
+      /* Segment adds first, since this worker's notifications may refer to their segments. The
+       * callbacks below don't add segments, so adds queued meanwhile can wait for the next flush */
+      if (PREDICT_FALSE (clib_atomic_load_relax_n (&app_wrk->n_seg_adds)))
+	{
+	  rv = app_worker_send_seg_adds (app_wrk, app, mq);
+	  if (PREDICT_FALSE (rv < 0))
+	    {
+	      app_worker_flush_force_detach (app, mq, is_builtin);
+	      return 0;
+	    }
+	  if (rv)
+	    {
+	      /* Ctrl ring full, so this worker's notifications wait for the adds. Mark the mq
+	       * congested only if there are any, as their flush retries and unsets it */
+	      if (n_evts)
+		app_worker_set_mq_wrk_congested (app_wrk, thread_index);
+	      svm_msg_q_unlock (mq);
+	      return 0;
+	    }
+	}
     }
 
   for (i = 0; i < n_evts; i++)
     {
-      evt = clib_fifo_head (app_wrk->wrk_evts[thread_index]);
+      /* Copy: callbacks can add events and grow the fifo, and some cases reread evt after them */
+      *evt = *clib_fifo_head (app_wrk->wrk_evts[thread_index]);
       if (!is_builtin)
 	{
 	  ring_index = mq_event_ring_index (evt->event_type);
@@ -321,10 +404,9 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	  break;
 	case SESSION_CTRL_EVT_APP_ADD_SEGMENT:
 	  rv = app->cb_fns.add_segment_callback (app_wrk->wrk_index, evt->as_u64[1]);
-	  /* Treat failed ctrl evt delivery as fatal, force detach, mq locked */
 	  if (PREDICT_FALSE (rv))
 	    {
-	      application_force_detach (app);
+	      app_worker_flush_force_detach (app, mq, is_builtin);
 	      return 0;
 	    }
 	  break;
@@ -332,12 +414,17 @@ app_worker_flush_events_inline (app_worker_t *app_wrk,
 	  rv = app->cb_fns.del_segment_callback (app_wrk->wrk_index, evt->as_u64[1]);
 	  if (PREDICT_FALSE (rv))
 	    {
-	      application_force_detach (app);
+	      app_worker_flush_force_detach (app, mq, is_builtin);
 	      return 0;
 	    }
 	  break;
 	case SESSION_CTRL_EVT_RPC:
 	  ((void (*) (session_t * s)) (evt->rpc_args.fp)) (evt->rpc_args.arg);
+	  break;
+	case SESSION_CTRL_EVT_WORKER_UPDATE_REPLY:
+	  /* Only apps with an mq update workers */
+	  if (!is_builtin)
+	    app_worker_send_worker_update_reply (app_wrk, evt->session_handle);
 	  break;
 	default:
 	  clib_warning ("unexpected event: %u", evt->event_type);

@@ -101,13 +101,9 @@ format_elf_section (u8 * s, va_list * args)
 		   "Name", "Index", "Type", "Size", "Align", "Address",
 		   "File offset");
 
-  s = format (s, "%-40s%10d%=20U%8Lx%16d%16Lx %Lx-%Lx",
-	      elf_section_name (em, es),
-	      es->index,
-	      format_elf_section_type, h->type,
-	      h->file_size,
-	      h->align,
-	      h->exec_address, h->file_offset, h->file_offset + h->file_size);
+  s = format (s, "%-40s%10d%=20U%8Lx%16Ld%16Lx %Lx-%Lx", elf_section_name (em, es), es->index,
+	      format_elf_section_type, h->type, h->file_size, h->align, h->exec_address,
+	      h->file_offset, h->file_offset + h->file_size);
 
   if (h->flags != 0)
     {
@@ -328,9 +324,8 @@ format_elf_relocation (u8 * s, va_list * args)
   t = vec_elt_at_index (em->symbol_tables, 0);
   sym = vec_elt_at_index (t->symbols, r->symbol_and_type >> 32);
 
-  s = format (s, "%16Lx%16U",
-	      r->address,
-	      format_elf_relocation_type, em, r->symbol_and_type & 0xff);
+  s = format (s, "%16Lx%16U", r->address, format_elf_relocation_type, em,
+	      (int) (r->symbol_and_type & 0xff));
 
   if (sym->section_index != 0)
     {
@@ -569,7 +564,7 @@ format_elf_main (u8 *s, va_list *args)
 		fh->section_header_file_offset,
 		fh->section_header_file_offset +
 		(u64) fh->section_header_count * fh->section_header_size);
-    s = format (s, "%U\n", format_elf_section, em, 0);
+    s = format (s, "%U\n", format_elf_section, em, NULL);
     vec_foreach (h, copy) s = format (s, "%U\n", format_elf_section, em, h);
 
     vec_free (copy);
@@ -593,7 +588,7 @@ format_elf_main (u8 *s, va_list *args)
 		(u64) fh->segment_header_count *
 		(u64) fh->segment_header_size);
 
-    s = format (s, "%U\n", format_elf_segment, 0);
+    s = format (s, "%U\n", format_elf_segment, NULL);
     vec_foreach (h, copy) s = format (s, "%U\n", format_elf_segment, h);
 
     vec_free (copy);
@@ -612,7 +607,7 @@ format_elf_main (u8 *s, va_list *args)
 	  format (s, "\nSymbols for section %s:\n",
 		  elf_section_name (em, es));
 
-	s = format (s, "%U\n", format_elf_symbol, em, 0, 0);
+	s = format (s, "%U\n", format_elf_symbol, em, NULL, NULL);
 	vec_foreach (sym, t->symbols)
 	  s = format (s, "%U\n", format_elf_symbol, em, t, sym);
       }
@@ -632,7 +627,7 @@ format_elf_main (u8 *s, va_list *args)
 	s = format (s, "\nRelocations for section %s:\n",
 		    elf_section_name (em, es));
 
-	s = format (s, "%U\n", format_elf_relocation, em, 0);
+	s = format (s, "%U\n", format_elf_relocation, em, NULL);
 	vec_foreach (r, t->relocations)
 	{
 	  s = format (s, "%U\n", format_elf_relocation, em, r);
@@ -646,9 +641,10 @@ format_elf_main (u8 *s, va_list *args)
       elf64_dynamic_entry_t *es, *e;
       s = format (s, "\nDynamic linker information:\n");
       es = vec_dup (em->dynamic_entries);
-      s = format (s, "%U\n", format_elf_dynamic_entry, em, 0);
+      s = format (s, "%U\n", format_elf_dynamic_entry, em, NULL);
       vec_foreach (e, es)
 	s = format (s, "%U\n", format_elf_dynamic_entry, em, e);
+      vec_free (es);
     }
 
   return s;
@@ -1826,9 +1822,7 @@ elf_write_file (elf_main_t *em, char *file_name)
 
 	  if (fwrite (&h, sizeof (h), 1, f) != 1)
 	    {
-	      error =
-		clib_error_return_unix (0, "write segment header %U",
-					format_elf_segment, em, s);
+	      error = clib_error_return_unix (0, "write segment header %U", format_elf_segment, s);
 	      goto error;
 	    }
 	}
@@ -1842,9 +1836,7 @@ elf_write_file (elf_main_t *em, char *file_name)
 
 	  if (fwrite (&h32, sizeof (h32), 1, f) != 1)
 	    {
-	      error =
-		clib_error_return_unix (0, "write segment header %U",
-					format_elf_segment, em, s);
+	      error = clib_error_return_unix (0, "write segment header %U", format_elf_segment, s);
 	      goto error;
 	    }
 	}

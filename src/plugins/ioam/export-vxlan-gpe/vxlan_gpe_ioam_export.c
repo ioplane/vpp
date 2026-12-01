@@ -15,8 +15,7 @@
 #include <plugins/vxlan-gpe/vxlan_gpe.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
-#include <vnet/format_fns.h>
+#include <vlib/api/api.h>
 #include <ioam/lib-vxlan-gpe/vxlan_gpe_ioam.h>
 
 /* define message IDs */
@@ -97,7 +96,7 @@ static void vl_api_vxlan_gpe_ioam_export_enable_disable_t_handler
 					     (ip4_address_t *)
 					     mp->src_address);
 
-  REPLY_MACRO (VL_API_VXLAN_GPE_IOAM_EXPORT_ENABLE_DISABLE_REPLY);
+  REPLY_MACRO_END (VL_API_VXLAN_GPE_IOAM_EXPORT_ENABLE_DISABLE_REPLY);
 }				/* API message handler */
 
 static clib_error_t *
@@ -166,7 +165,7 @@ vxlan_gpe_ioam_export_init (vlib_main_t * vm)
 
   /* Ask for a correctly-sized block of API message decode slots */
   em->msg_id_base = setup_message_id_table ();
-  em->unix_time_0 = (u32) time (0);	/* Store starting time */
+  em->unix_time_0 = time (0); /* Store starting time */
   em->vlib_time_0 = vlib_time_now (vm);
 
   em->my_hbh_slot = ~0;

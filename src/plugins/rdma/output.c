@@ -160,6 +160,7 @@ rdma_device_output_free_mlx5 (vlib_main_t *vm, const vlib_node_runtime_t *node, 
     {
       /* free sent buffers and update txq head */
       if (mode == RDMA_MLX5_TX_MODE_SEND)
+	/* coverity[tainted_data] - the used size is validated against buf_sz above */
 	rdma_buffer_free_from_ring_mlx5 (vm, txq->bufs, txq->head & mask, buf_sz,
 					 RDMA_TXQ_USED_SZ (txq->head, buf_tail));
       else
@@ -206,6 +207,7 @@ rdma_device_output_tx_mlx5_doorbell (rdma_txq_t *txq, struct mlx5_wqe_ctrl_seg *
   txq->dv_sq_dbrec[MLX5_SND_DBR] = htobe32 (sq_tail);
   CLIB_MMIO_WMB ();
   txq->dv_sq_db[0] = *(u64 *) last;
+  clib_flush_store_buffers ();
 }
 
 static_always_inline void

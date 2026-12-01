@@ -19,9 +19,6 @@ add_vpp_plugin(mactime
 
   API_FILES
   mactime.api
-
-  API_TEST_SOURCES
-  mactime_test.c
 )
 
 option(VPP_BUILD_MACTIME_TOP "Build mactime plugin 'top' tool" OFF)
@@ -33,7 +30,7 @@ if(VPP_BUILD_MACTIME_TOP)
     DEPENDS api_headers
 
     LINK_LIBRARIES
-    vlibmemoryclient
+    vlibapi
     vppapiclient
     svm
     vppinfra

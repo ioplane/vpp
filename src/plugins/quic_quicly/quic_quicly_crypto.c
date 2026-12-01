@@ -126,10 +126,22 @@ format_quic_quicly_crypto_context (u8 *s, va_list *args)
   quic_quicly_crypto_ctx_t *crctx = va_arg (*args, quic_quicly_crypto_ctx_t *);
 
   s = format (s, "%U", format_quic_crypto_context, &crctx->ctx);
-  s = format (s, "[idle-timeout: %u]", crctx->quicly_ctx.transport_params.max_idle_timeout);
+  s = format (s, "[idle-timeout: %llu]",
+	      (unsigned long long) crctx->quicly_ctx.transport_params.max_idle_timeout);
   if (crctx->client_hello_ctx.alpn_protos[0] != TLS_ALPN_PROTO_NONE)
     s = format (s, "[%U]", format_quic_quicly_crypto_context_alpn_list, crctx);
   return s;
+}
+
+void
+quic_quicly_set_initial_cwnd_packets (u32 packets)
+{
+  quic_quicly_crypto_ctx_t **crctx;
+  u32 initial_cwnd_packets = packets ? packets : quicly_spec_context.initcwnd_packets;
+
+  /* The CLI holds the worker barrier. Listeners reuse these contexts on accept. */
+  pool_foreach (crctx, quic_quicly_crypto_main.crypto_ctx_pool)
+    (*crctx)->quicly_ctx.initcwnd_packets = initial_cwnd_packets;
 }
 
 void
@@ -187,7 +199,7 @@ quic_quicly_crypto_context_alloc ()
   clib_memset (*crctx, 0, sizeof (quic_quicly_crypto_ctx_t));
   idx = (crctx - qqcm->crypto_ctx_pool);
   (*crctx)->ctx.ctx_index = QUIC_CRCTX_CTX_INDEX_ENCODE (0, idx);
-  QUIC_DBG (2, "Allocated crctx: crctx_ndx 0x%08lx, index %u", (*crctx)->ctx.ctx_index, idx);
+  QUIC_DBG (2, "Allocated crctx: crctx_ndx 0x%08x, index %u", (*crctx)->ctx.ctx_index, idx);
 
   return *crctx;
 }
@@ -205,7 +217,7 @@ quic_quicly_crypto_context_free_if_needed (quic_quicly_crypto_ctx_t *crctx)
     return;
 
   idx = QUIC_CRCTX_CTX_INDEX_DECODE_INDEX (crctx->ctx.ctx_index);
-  QUIC_DBG (2, "Free crctx: crctx_ndx 0x%08lx, index %u", crctx->ctx.ctx_index, idx);
+  QUIC_DBG (2, "Free crctx: crctx_ndx 0x%08x, index %u", crctx->ctx.ctx_index, idx);
   quic_quicly_crypto_context_make_key_from_crctx (&kv, crctx);
   clib_bihash_add_del_40_8 (&qqcm->crypto_ctx_hash, &kv, 0 /* is_add */);
   if (crctx->filtered_cipher_suites)
@@ -229,10 +241,9 @@ quic_quicly_crypto_context_free_if_needed (quic_quicly_crypto_ctx_t *crctx)
       crctx->quicly_ctx.cid_encryptor = NULL;
     }
   if (crctx->quicly_ctx.tls)
-    {
-      ptls_release_private_key (&crctx->sc);
-      ptls_free_certificate_chain (crctx->quicly_ctx.tls);
-    }
+    ptls_release_private_key (&crctx->sc);
+  ptls_free_certificate_chain (crctx->cert_chain);
+  crctx->cert_chain = NULL;
   if (CLIB_DEBUG)
     memset (crctx, 0xfe, sizeof (*crctx));
   pool_put_index (qqcm->crypto_ctx_pool, idx);
@@ -246,6 +257,14 @@ quic_quicly_on_client_hello_ptls (ptls_on_client_hello_t *self, ptls_t *tls,
     (quic_quicly_on_client_hello_t *) self;
   const tls_alpn_proto_id_t *alpn_proto;
   int i, j, ret;
+
+  /* Picotls servers keep the client's SNI only if accepted here. Apps can retrieve it */
+  if (params->server_name.len)
+    {
+      ret = ptls_set_server_name (tls, (char *) params->server_name.base, params->server_name.len);
+      if (ret)
+	return ret;
+    }
 
   /* handle ALPN, both sides need to offer something */
   if (params->negotiated_protocols.count && ch_ctx->alpn_protos[0])
@@ -305,7 +324,7 @@ quic_quicly_cleanup_certkey_int_ctx (app_certkey_int_ctx_t *cki)
 	}
     }
   EVP_PKEY_free (cki->key);
-  clib_mem_free (cki->cert);
+  ptls_free_certificate_chain (cki->cert);
 }
 
 static int
@@ -350,14 +369,39 @@ static void
 quic_quicly_ca_trust_int_ctx_update (app_crypto_ca_trust_int_ctx_t *cti, app_crypto_ca_trust_t *ct,
 				     app_crypto_ca_trust_update_type_t type)
 {
-  X509_STORE_free (cti->ca_store);
-  cti->ca_store = 0;
+  quic_quicly_crypto_main_t *qqcm = &quic_quicly_crypto_main;
+  X509_STORE *old_store = cti->ca_store;
+  quic_quicly_crypto_ctx_t **crctx;
 
   if (type == APP_CA_TRUST_UPDATE_TYPE_DEL)
-    return;
+    {
+      X509_STORE_free (old_store);
+      cti->ca_store = 0;
+      return;
+    }
 
   if (!quic_quicly_init_int_ca_trust_ctx (ct, cti->thread_index))
-    clib_warning ("failed to rebuild ca trust ctx after CRL update");
+    {
+      clib_warning ("failed to rebuild ca trust ctx after CRL update");
+      return;
+    }
+
+  if (!old_store)
+    return;
+
+  /* Listeners retain their verifier across connections. Replace the store
+   * reference in each verifier while the main thread holds the worker barrier. */
+  pool_foreach (crctx, qqcm->crypto_ctx_pool)
+    {
+      ptls_openssl_verify_certificate_t *verifier = &(*crctx)->verify_cert.super;
+      if (verifier->cert_store != old_store)
+	continue;
+
+      X509_STORE_up_ref (cti->ca_store);
+      verifier->cert_store = cti->ca_store;
+      X509_STORE_free (old_store);
+    }
+  X509_STORE_free (old_store);
 }
 
 static app_crypto_ca_trust_int_ctx_t *
@@ -622,7 +666,7 @@ quic_quicly_crypto_context_init_data (quic_quicly_crypto_ctx_t *crctx, quic_ctx_
   const tls_alpn_proto_id_t *alpn_proto;
   u32 i;
 
-  QUIC_DBG (2, "Init crctx: crctx_ndx 0x%08lx", crctx->ctx.ctx_index);
+  QUIC_DBG (2, "Init crctx: crctx_ndx 0x%08x", crctx->ctx.ctx_index);
 
   quicly_ctx = &crctx->quicly_ctx;
   ptls_ctx = &crctx->ptls_ctx;
@@ -698,17 +742,20 @@ quic_quicly_crypto_context_init_data (quic_quicly_crypto_ctx_t *crctx, quic_ctx_
   quicly_ctx->tls = ptls_ctx;
   quicly_ctx->enable_ratio.pacing = qm->enable_tx_pacing ? 255 : 0;
   quicly_ctx->enable_ratio.respect_app_limited = qm->respect_app_limited ? 255 : 0;
+  if (qm->initial_cwnd_packets)
+    quicly_ctx->initcwnd_packets = qm->initial_cwnd_packets;
+  quicly_ctx->default_jumpstart_cwnd_packets = qm->jumpstart_cwnd_packets;
 
   quicly_amend_ptls_context (quicly_ctx->tls);
 
   if (quic_quicly_crypto_engine_is_vpp ())
     {
-      QUIC_DBG (2, "Init crctx: crypto engine vpp, crctx_ndx 0x%08lx", crctx->ctx.ctx_index);
+      QUIC_DBG (2, "Init crctx: crypto engine vpp, crctx_ndx 0x%08x", crctx->ctx.ctx_index);
       quicly_ctx->crypto_engine = &quic_quicly_crypto_engine;
     }
   else
     {
-      QUIC_DBG (2, "Init crctx: crypto engine quicly, crctx_ndx 0x%08lx", crctx->ctx.ctx_index);
+      QUIC_DBG (2, "Init crctx: crypto engine quicly, crctx_ndx 0x%08x", crctx->ctx.ctx_index);
       quicly_ctx->crypto_engine = &quicly_default_crypto_engine;
     }
 
@@ -760,6 +807,7 @@ quic_quicly_crypto_context_init_data (quic_quicly_crypto_ctx_t *crctx, quic_ctx_
 
   ptls_assign_private_key (&crctx->sc, quicly_ctx->tls, cki->key);
   ptls_assign_certificate_chain (quicly_ctx->tls, cki->cert);
+  crctx->cert_chain = cki->cert;
 
   return 0;
 }
@@ -788,10 +836,11 @@ quic_quicly_crypto_context_get_or_alloc (quic_ctx_t *ctx)
   quic_quicly_crypto_context_make_key_from_ctx (&kv, ctx);
   if (clib_bihash_search_40_8 (&qqcm->crypto_ctx_hash, &kv, &kv) == 0)
     {
-      crctx = quic_quicly_crypto_context_get (kv.value);
-      QUIC_DBG (2, "Found existing crypto context: crctx_ndx 0x%lx (%d), thread %u", kv.value,
-		kv.value, ctx->c_thread_index);
-      ctx->crypto_context_index = kv.value;
+      u32 ctx_index = kv.value;
+      crctx = quic_quicly_crypto_context_get (ctx_index);
+      QUIC_DBG (2, "Found existing crypto context: crctx_ndx 0x%x (%u), thread %u", ctx_index,
+		ctx_index, ctx->c_thread_index);
+      ctx->crypto_context_index = ctx_index;
       clib_atomic_add_fetch (&crctx->ctx.n_subscribers, 1);
       return crctx;
     }
@@ -1038,7 +1087,7 @@ quic_quicly_crypto_decrypt_packet (quic_ctx_t *qctx,
   ptlen = aead_crctx->op.len;
   if (ptlen == SIZE_MAX)
     {
-      QUIC_ERR ("aead decryption failure (pn: %d)", pn);
+      QUIC_ERR ("aead decryption failure (pn: %llu)", (unsigned long long) pn);
       return;
     }
 
@@ -1098,7 +1147,7 @@ quic_quicly_crypto_cipher_setup_crypto (ptls_cipher_context_t *_ctx,
     }
   else
     {
-      QUIC_DBG (1, "%s, Invalid crypto cipher : ", __func__, _ctx->algo->name);
+      QUIC_DBG (1, "%s: invalid crypto cipher %s", __func__, _ctx->algo->name);
       assert (0);
     }
 

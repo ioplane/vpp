@@ -238,6 +238,10 @@ remove_free_block (void *v, uword b, uword i)
 
   l = vec_len (h->free_lists[b]);
 
+  /* Nothing to remove; also avoids unsigned underflow of l - 1. */
+  if (l == 0)
+    return;
+
   if (i < l - 1)
     {
       uword t = h->free_lists[b][l - 1];
@@ -650,11 +654,11 @@ debug_elt (u8 * s, void *v, word i, word n)
     {
       s = format (s, "  ");
       if (heap_is_free (e))
-	s = format (s, "index %4d, free\n", e - h->elts);
+	s = format (s, "index %4ld, free\n", e - h->elts);
       else if (h->format_elt)
 	s = format (s, "%U", h->format_elt, v, elt_data (v, e));
       else
-	s = format (s, "index %4d, used\n", e - h->elts);
+	s = format (s, "index %4ld, used\n", e - h->elts);
       i++;
       if (e == e1)
 	break;

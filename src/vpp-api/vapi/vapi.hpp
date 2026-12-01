@@ -197,20 +197,21 @@ public:
    * @brief connect to vpp
    *
    * @param name application name
-   * @param chroot_prefix shared memory prefix
+   * @param socket_path path of the api socket, NULL for the default
    * @param max_queued_request max number of outstanding requests queued
    * @param handle_keepalives handle memclnt_keepalive automatically
+   * @param use_socket_only exchange the messages over the api socket, not
+   *                    through the memfd region
    *
    * @return VAPI_OK on success, other error code on error
    */
   vapi_error_e
-  connect (const char *name, const char *chroot_prefix,
-	   int max_outstanding_requests, int response_queue_size,
-	   bool handle_keepalives = true, bool use_uds = false)
+  connect (const char *name, const char *socket_path, int max_outstanding_requests,
+	   int response_queue_size, bool handle_keepalives = true, bool use_socket_only = false)
   {
-    return vapi_connect_ex (vapi_ctx, name, chroot_prefix,
-			    max_outstanding_requests, response_queue_size,
-			    VAPI_MODE_BLOCKING, handle_keepalives, use_uds);
+    return vapi_connect_ex (vapi_ctx, name, socket_path, max_outstanding_requests,
+			    response_queue_size, VAPI_MODE_BLOCKING, handle_keepalives,
+			    use_socket_only);
   }
 
   /**
@@ -246,6 +247,20 @@ public:
   }
 
   /**
+   * @brief get the underlying vapi context
+   *
+   * @note use this to call C API functions, e.g. vapi_stop_rx_thread (), on
+   * this connection
+   *
+   * @return vapi context
+   */
+  vapi_ctx_t
+  get_ctx ()
+  {
+    return vapi_ctx;
+  }
+
+  /**
    * @brief wait for responses from vpp and assign them to appropriate objects
    *
    * @param limit stop dispatch after the limit object received it's response
@@ -267,6 +282,15 @@ public:
           {
             return rv;
           }
+	u16 vpp_id = be16toh (*static_cast<u16 *> (shm_data));
+	if (VAPI_INVALID_MSG_ID == vapi_lookup_vapi_msg_id_t (vapi_ctx, vpp_id))
+	  {
+	    VAPI_ERR ("Unknown msg ID received, id `%u' marked as not supported",
+		      (unsigned) vpp_id);
+	    /* not yet tracked by on_shm_data_alloc (), so no msg_free () */
+	    vapi_msg_free (vapi_ctx, shm_data);
+	    return VAPI_EINVAL;
+	  }
 #if VAPI_CPP_DEBUG_LEAKS
         on_shm_data_alloc (shm_data);
 #endif

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2014-2020 Cisco and/or its affiliates.
+ * Copyright (c) 2014-2026 Cisco and/or its affiliates.
+ * Copyright (c) 2021-2026 Cisco and/or its affiliates.
  */
 
 /*
@@ -11,7 +12,9 @@
 #include <vpp/api/types.h>
 #include <vppinfra/socket.h>
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
+#include <vlibapi/memory_client.h>
+#include <vlibapi/api_desc.h>
 #include <vnet/ip/ip.h>
 #include <vnet/ip-neighbor/ip_neighbor.h>
 #include <vnet/ip/ip_types_api.h>
@@ -41,23 +44,9 @@
 #include <inttypes.h>
 #include <sys/stat.h>
 
-#include <vlibmemory/memclnt.api_enum.h>
-#include <vlibmemory/memclnt.api_types.h>
-#include <vlibmemory/memclnt.api_tojson.h>
-#include <vlibmemory/memclnt.api_fromjson.h>
-
-#define vl_endianfun		/* define message structures */
-#include <vlibmemory/memclnt.api.h>
-#undef vl_endianfun
-
-#define vl_calcsizefun
-#include <vlibmemory/memclnt.api.h>
-#undef vl_calcsizefun
-
-/* instantiate all the print functions we know about */
-#define vl_printfun
-#include <vlibmemory/memclnt.api.h>
-#undef vl_printfun
+#include <vlibapi/memclnt.api_enum.h>
+#include <vlibapi/memclnt.api_types.h>
+#include <vlib/api/vlib.api_types.h>
 
 #define __plugin_msg_base 0
 #include <vlibapi/vat_helper_macros.h>
@@ -65,7 +54,6 @@
 void vl_api_set_elog_main (elog_main_t * m);
 int vl_api_set_elog_trace_api_messages (int enable);
 
-#if VPP_API_TEST_BUILTIN == 0
 #include <netdb.h>
 
 u32
@@ -88,43 +76,23 @@ vat_socket_connect (vat_main_t * vam)
   /* vpp expects the client index in network order */
   vam->my_client_index = htonl (socket_client_main.client_index);
   am->my_client_index = vam->my_client_index;
+
+  /* the api socket is the control channel, the messages use the memfd */
+  if (vam->no_memfd)
+    return 0;
+  if ((rv = vat_sock_init_shm (vam)))
+    return rv;
+  vam->vl_input_queue = am->shmem_hdr->vl_input_queue;
+  vam->my_client_index = am->my_client_index;
+  vam->client_index_invalid = 0;
   return 0;
 }
-#else /* vpp built-in case, we don't do sockets... */
-int
-vat_socket_connect (vat_main_t * vam)
-{
-  return 0;
-}
-
-int
-vl_socket_client_read (int wait)
-{
-  return -1;
-};
-
-int
-vl_socket_client_write ()
-{
-  return -1;
-};
-
-void *
-vl_socket_client_msg_alloc (int nbytes)
-{
-  return 0;
-}
-#endif
 
 
 f64
 vat_time_now (vat_main_t * vam)
 {
-#if VPP_API_TEST_BUILTIN
-  return vlib_time_now (vam->vlib_main);
-#else
   return clib_time_now (&vam->clib_time);
-#endif
 }
 
 void
@@ -140,9 +108,6 @@ errmsg (char *fmt, ...)
 
   vec_add1 (s, 0);
 
-#if VPP_API_TEST_BUILTIN
-  vlib_cli_output (vam->vlib_main, (char *) s);
-#else
   {
     if (vam->ifp != stdin)
       fformat (vam->ofp, "%s(%d): \n", vam->current_file,
@@ -151,12 +116,10 @@ errmsg (char *fmt, ...)
       fformat (vam->ofp, "%s\n", (char *) s);
     fflush (vam->ofp);
   }
-#endif
 
   vec_free (s);
 }
 
-#if VPP_API_TEST_BUILTIN == 0
 
 /* Parse an IP4 address %d.%d.%d.%d. */
 uword
@@ -379,20 +342,7 @@ format_ipsec_integ_alg (u8 * s, va_list * args)
   return format (s, "%s", t);
 }
 
-#else /* VPP_API_TEST_BUILTIN == 1 */
-static uword
-api_unformat_sw_if_index (unformat_input_t * input, va_list * args)
-{
-  vat_main_t *vam __clib_unused = va_arg (*args, vat_main_t *);
-  vnet_main_t *vnm = vnet_get_main ();
-  u32 *result = va_arg (*args, u32 *);
 
-  return unformat (input, "%U", unformat_vnet_sw_interface, vnm, result);
-}
-
-#endif /* VPP_API_TEST_BUILTIN */
-
-#if (VPP_API_TEST_BUILTIN==0)
 
 static const char *mfib_flag_names[] = MFIB_ENTRY_NAMES_SHORT;
 static const char *mfib_flag_long_names[] = MFIB_ENTRY_NAMES_LONG;
@@ -467,11 +417,14 @@ format_ip6_address (u8 * s, va_list * args)
 	  n_zeros = 0;
 	}
       n_zeros += is_zero;
-      if ((!is_zero && n_zeros > max_n_zeros)
-	  || (i + 1 >= ARRAY_LEN (a->as_u16) && n_zeros > max_n_zeros))
+      if (n_zeros > max_n_zeros)
 	{
 	  i_max_n_zero = i_first_zero;
 	  max_n_zeros = n_zeros;
+	}
+
+      if (!is_zero)
+	{
 	  i_first_zero = ARRAY_LEN (a->as_u16);
 	  n_zeros = 0;
 	}
@@ -532,7 +485,6 @@ format_ethernet_address (u8 * s, va_list * args)
   return format (s, "%02x:%02x:%02x:%02x:%02x:%02x",
 		 a[0], a[1], a[2], a[3], a[4], a[5]);
 }
-#endif
 
 void
 ip_set (ip46_address_t * dst, void *src, u8 is_ip4)
@@ -711,29 +663,6 @@ typedef struct
   u8 *name;
   u32 value;
 } name_sort_t;
-
-#define STR_VTR_OP_CASE(op)     \
-    case L2_VTR_ ## op:         \
-        return "" # op;
-
-static const char *
-str_vtr_op (u32 vtr_op)
-{
-  switch (vtr_op)
-    {
-      STR_VTR_OP_CASE (DISABLED);
-      STR_VTR_OP_CASE (PUSH_1);
-      STR_VTR_OP_CASE (PUSH_2);
-      STR_VTR_OP_CASE (POP_1);
-      STR_VTR_OP_CASE (POP_2);
-      STR_VTR_OP_CASE (TRANSLATE_1_1);
-      STR_VTR_OP_CASE (TRANSLATE_1_2);
-      STR_VTR_OP_CASE (TRANSLATE_2_1);
-      STR_VTR_OP_CASE (TRANSLATE_2_2);
-    }
-
-  return "UNKNOWN";
-}
 
 uword
 unformat_vlib_pci_addr (unformat_input_t *input, va_list *args)
@@ -935,7 +864,6 @@ typedef struct
   u16 src_port, dst_port;
 } tcpudp_header_t;
 
-#if VPP_API_TEST_BUILTIN == 0
 uword
 unformat_tcp_mask (unformat_input_t *input, va_list *args)
 {
@@ -1415,7 +1343,6 @@ unformat_classify_mask (unformat_input_t * input, va_list * args)
 
   return 0;
 }
-#endif /* VPP_API_TEST_BUILTIN */
 
 #define foreach_l2_next                         \
 _(drop, DROP)                                   \
@@ -1511,7 +1438,6 @@ out:
   return 1;
 }
 
-#if VPP_API_TEST_BUILTIN == 0
 uword
 unformat_l4_match (unformat_input_t * input, va_list * args)
 {
@@ -1895,7 +1821,6 @@ unformat_qos_source (unformat_input_t * input, va_list * args)
 
   return 1;
 }
-#endif
 
 uword
 api_unformat_classify_match (unformat_input_t * input, va_list * args)
@@ -2020,22 +1945,11 @@ _("disable",  L2_VTR_DISABLED)  \
 _("pop",  L2_VTR_POP_2)         \
 _("push",  L2_VTR_PUSH_2)
 
-static int
-api_sock_init_shm (vat_main_t * vam)
+int
+vat_sock_init_shm (vat_main_t *vam)
 {
-#if VPP_API_TEST_BUILTIN == 0
-  unformat_input_t *i = vam->input;
   vl_api_shm_elem_config_t *config = 0;
-  u64 size = 64 << 20;
   int rv;
-
-  while (unformat_check_input (i) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (i, "size %U", unformat_memory_size, &size))
-	;
-      else
-	break;
-    }
 
   /*
    * Canned custom ring allocator config.
@@ -2074,17 +1988,31 @@ api_sock_init_shm (vat_main_t * vam)
   if (!rv)
     vam->client_index_invalid = 1;
   return rv;
-#else
-  return -99;
-#endif
+}
+
+
+static int
+api_sock_init_shm (vat_main_t *vam)
+{
+  unformat_input_t *i = vam->input;
+
+  /* the size is only accepted for compatibility, vpp decides it */
+  while (unformat_check_input (i) != UNFORMAT_END_OF_INPUT)
+    {
+      u64 size;
+      if (unformat (i, "size %U", unformat_memory_size, &size))
+	;
+      else
+	break;
+    }
+
+  return vat_sock_init_shm (vam);
 }
 
 static int
 q_or_quit (vat_main_t * vam)
 {
-#if VPP_API_TEST_BUILTIN == 0
   longjmp (vam->jump_buf, 1);
-#endif
   return 0;			/* not so much */
 }
 
@@ -2109,7 +2037,6 @@ comment (vat_main_t * vam)
 static int
 elog_save (vat_main_t * vam)
 {
-#if VPP_API_TEST_BUILTIN == 0
   elog_main_t *em = &vam->elog_main;
   unformat_input_t *i = vam->input;
   char *file, *chroot_file;
@@ -2141,9 +2068,6 @@ elog_save (vat_main_t * vam)
 
   if (error)
     clib_error_report (error);
-#else
-  errmsg ("Use the vpp event loger...");
-#endif
 
   return 0;
 }
@@ -2151,7 +2075,6 @@ elog_save (vat_main_t * vam)
 static int
 elog_setup (vat_main_t * vam)
 {
-#if VPP_API_TEST_BUILTIN == 0
   elog_main_t *em = &vam->elog_main;
   unformat_input_t *i = vam->input;
   u32 nevents = 128 << 10;
@@ -2162,39 +2085,28 @@ elog_setup (vat_main_t * vam)
   vl_api_set_elog_main (em);
   vl_api_set_elog_trace_api_messages (1);
   errmsg ("Event logger initialized with %u events", nevents);
-#else
-  errmsg ("Use the vpp event loger...");
-#endif
   return 0;
 }
 
 static int
 elog_enable (vat_main_t * vam)
 {
-#if VPP_API_TEST_BUILTIN == 0
   elog_main_t *em = &vam->elog_main;
 
   elog_enable_disable (em, 1 /* enable */ );
   vl_api_set_elog_trace_api_messages (1);
   errmsg ("Event logger enabled...");
-#else
-  errmsg ("Use the vpp event loger...");
-#endif
   return 0;
 }
 
 static int
 elog_disable (vat_main_t * vam)
 {
-#if VPP_API_TEST_BUILTIN == 0
   elog_main_t *em = &vam->elog_main;
 
   elog_enable_disable (em, 0 /* enable */ );
   vl_api_set_elog_trace_api_messages (1);
   errmsg ("Event logger disabled...");
-#else
-  errmsg ("Use the vpp event loger...");
-#endif
   return 0;
 }
 
@@ -2299,6 +2211,8 @@ help (vat_main_t * vam)
       hs = hash_get_mem (vam->help_by_name, name);
       if (hs)
 	print (vam->ofp, "usage: %s %s", name, hs[0]);
+      else if (vat_api_msg_exists ((char *) name))
+	vat_api_msg_help (vam, (char *) name);
       else
 	print (vam->ofp, "No such msg / command '%s'", name);
       vec_free (name);
@@ -2312,13 +2226,14 @@ help (vat_main_t * vam)
       vec_add1 (cmds, (u8 *)(p->key));
     }));
 
-  vec_sort_with_function (cmds, cmd_cmp);
+    cmds = vat_api_msg_add_names (vam, cmds);
+    vec_sort_with_function (cmds, cmd_cmp);
 
-  for (j = 0; j < vec_len (cmds); j++)
-    print (vam->ofp, "%s", cmds[j]);
+    for (j = 0; j < vec_len (cmds); j++)
+      print (vam->ofp, "%s", cmds[j]);
 
-  vec_free (cmds);
-  return 0;
+    vec_free (cmds);
+    return 0;
 }
 
 static int
@@ -2461,63 +2376,8 @@ get_msg_id (vat_main_t * vam)
 }
 
 static int
-search_node_table (vat_main_t * vam)
-{
-  unformat_input_t *line_input = vam->input;
-  u8 *node_to_find;
-  int j;
-  vlib_node_t *node, *next_node;
-  uword *p;
-
-  if (vam->graph_node_index_by_name == 0)
-    {
-      print (vam->ofp, "Node table empty, issue get_node_graph...");
-      return 0;
-    }
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "%s", &node_to_find))
-	{
-	  vec_add1 (node_to_find, 0);
-	  p = hash_get_mem (vam->graph_node_index_by_name, node_to_find);
-	  if (p == 0)
-	    {
-	      print (vam->ofp, "%s not found...", node_to_find);
-	      goto out;
-	    }
-	  node = vam->graph_nodes[0][p[0]];
-	  print (vam->ofp, "[%d] %s", p[0], node->name);
-	  for (j = 0; j < vec_len (node->next_nodes); j++)
-	    {
-	      if (node->next_nodes[j] != ~0)
-		{
-		  next_node = vam->graph_nodes[0][node->next_nodes[j]];
-		  print (vam->ofp, "  [%d] %s", j, next_node->name);
-		}
-	    }
-	}
-
-      else
-	{
-	  clib_warning ("parse error '%U'", format_unformat_error,
-			line_input);
-	  return -99;
-	}
-
-    out:
-      vec_free (node_to_find);
-
-    }
-
-  return 0;
-}
-
-
-static int
 script (vat_main_t * vam)
 {
-#if (VPP_API_TEST_BUILTIN==0)
   u8 *s = 0;
   char *save_current_file;
   unformat_input_t save_input;
@@ -2561,10 +2421,6 @@ script (vat_main_t * vam)
   vec_free (s);
 
   return 0;
-#else
-  clib_warning ("use the exec command...");
-  return -99;
-#endif
 }
 
 static int
@@ -2574,87 +2430,99 @@ echo (vat_main_t * vam)
   return 0;
 }
 
-int exec (vat_main_t *vam) __attribute__ ((weak));
+static void
+vl_api_cli_inband_reply_t_handler (vl_api_cli_inband_reply_t *mp)
+{
+  vat_main_t *vam = &vat_main;
+  i32 retval = ntohl (mp->retval);
+
+  vec_reset_length (vam->cmd_reply);
+
+  vam->retval = retval;
+  if (retval == 0)
+    vam->cmd_reply = vl_api_from_api_to_new_vec (mp, &mp->reply);
+  vam->result_ready = 1;
+}
+
+/*
+ * Pass CLI buffers directly in the CLI_INBAND API message,
+ * instead of an additional shared memory area.
+ */
+static int
+exec_inband (vat_main_t *vam)
+{
+  vl_api_cli_inband_t *mp;
+  unformat_input_t *i = vam->input;
+  u8 *buf = 0;
+  u32 id, reply_id;
+  int ret;
+
+  if (vec_len (i->buffer) == 0)
+    return -1;
+
+  if (vam->exec_mode == 0 && unformat (i, "mode"))
+    {
+      vam->exec_mode = 1;
+      return 0;
+    }
+  if (vam->exec_mode == 1 && (unformat (i, "exit") || unformat (i, "quit")))
+    {
+      vam->exec_mode = 0;
+      return 0;
+    }
+
+  id = vl_msg_api_get_msg_index ((u8 *) VL_API_CLI_INBAND_CRC);
+  reply_id = vl_msg_api_get_msg_index ((u8 *) VL_API_CLI_INBAND_REPLY_CRC);
+
+  if (id == ~0 || reply_id == ~0)
+    {
+      errmsg ("VPP does not have the message 'cli_inband'");
+      return -99;
+    }
+
+  vl_msg_api_config (&(vl_msg_api_msg_config_t) {
+    .id = reply_id,
+    .name = "cli_inband_reply",
+    .handler = vl_api_cli_inband_reply_t_handler,
+    .is_mp_safe = 1,
+  });
+
+  /*
+   * In order for the CLI command to work, it
+   * must be a vector ending in \n, not a C-string ending
+   * in \n\0.
+   */
+  vec_validate (buf, sizeof (*mp) + vec_len (i->buffer) - 1);
+  mp = (void *) buf;
+  mp->_vl_msg_id = htons (id);
+  mp->client_index = vam->my_client_index;
+  vl_api_vec_to_api_string (i->buffer, &mp->cmd);
+
+  ret = vat_api_msg_send_and_wait (vam, buf, vec_len (buf));
+  vec_free (buf);
+
+  /* json responses may or may not include a useful reply... */
+  if (vec_len (vam->cmd_reply))
+    print (vam->ofp, "%v", (char *) (vam->cmd_reply));
+  return ret;
+}
+
 int
 exec (vat_main_t *vam)
 {
-  return -1;
+  return exec_inband (vam);
 }
 
 static int
-name_sort_cmp (void *a1, void *a2)
+cli (vat_main_t *vam)
 {
-  name_sort_t *n1 = a1;
-  name_sort_t *n2 = a2;
-
-  return strcmp ((char *) n1->name, (char *) n2->name);
+  return exec_inband (vam);
 }
 
 static int
-dump_interface_table (vat_main_t *vam)
+cli_inband (vat_main_t *vam)
 {
-  hash_pair_t *p;
-  name_sort_t *nses = 0, *ns;
-
-  if (vam->json_output)
-    {
-      clib_warning (
-	"JSON output supported only for VPE API calls and dump_stats_table");
-      return -99;
-    }
-
-  hash_foreach_pair (p, vam->sw_if_index_by_interface_name, ({
-		       vec_add2 (nses, ns, 1);
-		       ns->name = (u8 *) (p->key);
-		       ns->value = (u32) p->value[0];
-		     }));
-
-  vec_sort_with_function (nses, name_sort_cmp);
-
-  print (vam->ofp, "%-25s%-15s", "Interface", "sw_if_index");
-  vec_foreach (ns, nses)
-    {
-      print (vam->ofp, "%-25s%-15d", ns->name, ns->value);
-    }
-  vec_free (nses);
-  return 0;
-}
-
-static int
-dump_sub_interface_table (vat_main_t *vam)
-{
-  const sw_interface_subif_t *sub = NULL;
-
-  if (vam->json_output)
-    {
-      clib_warning (
-	"JSON output supported only for VPE API calls and dump_stats_table");
-      return -99;
-    }
-
-  print (vam->ofp, "%-30s%-12s%-11s%-7s%-5s%-9s%-9s%-6s%-8s%-10s%-10s",
-	 "Interface", "sw_if_index", "sub id", "dot1ad", "tags", "outer id",
-	 "inner id", "exact", "default", "outer any", "inner any");
-
-  vec_foreach (sub, vam->sw_if_subif_table)
-    {
-      print (vam->ofp, "%-30s%-12d%-11d%-7s%-5d%-9d%-9d%-6d%-8d%-10d%-10d",
-	     sub->interface_name, sub->sw_if_index, sub->sub_id,
-	     sub->sub_dot1ad ? "dot1ad" : "dot1q", sub->sub_number_of_tags,
-	     sub->sub_outer_vlan_id, sub->sub_inner_vlan_id,
-	     sub->sub_exact_match, sub->sub_default,
-	     sub->sub_outer_vlan_id_any, sub->sub_inner_vlan_id_any);
-      if (sub->vtr_op != L2_VTR_DISABLED)
-	{
-	  print (vam->ofp,
-		 "  vlan-tag-rewrite - op: %-14s [ dot1q: %d "
-		 "tag1: %d tag2: %d ]",
-		 str_vtr_op (sub->vtr_op), sub->vtr_push_dot1q, sub->vtr_tag1,
-		 sub->vtr_tag2);
-	}
-    }
-
-  return 0;
+  return exec_inband (vam);
 }
 
 /* List of API message constructors, CLI names map to api_xxx */
@@ -2662,25 +2530,25 @@ dump_sub_interface_table (vat_main_t *vam)
 _(get_first_msg_id, "client <name>")					\
 _(sock_init_shm, "size <nnn>")						\
 /* List of command functions, CLI names map directly to functions */
-#define foreach_cli_function                                                  \
-  _ (comment, "usage: comment <ignore-rest-of-line>")                         \
-  _ (dump_interface_table, "usage: dump_interface_table")                     \
-  _ (dump_sub_interface_table, "usage: dump_sub_interface_table")             \
-  _ (dump_macro_table, "usage: dump_macro_table ")                            \
-  _ (dump_msg_api_table, "usage: dump_msg_api_table")                         \
-  _ (elog_setup, "usage: elog_setup [nevents, default 128K]")                 \
-  _ (elog_disable, "usage: elog_disable")                                     \
-  _ (elog_enable, "usage: elog_enable")                                       \
-  _ (elog_save, "usage: elog_save <filename>")                                \
-  _ (get_msg_id, "usage: get_msg_id name_and_crc")                            \
-  _ (echo, "usage: echo <message>")                                           \
-  _ (help, "usage: help")                                                     \
-  _ (q, "usage: quit")                                                        \
-  _ (quit, "usage: quit")                                                     \
-  _ (search_node_table, "usage: search_node_table <name>...")                 \
-  _ (set, "usage: set <variable-name> <value>")                               \
-  _ (script, "usage: script <file-name>")                                     \
-  _ (statseg, "usage: statseg")                                               \
+#define foreach_cli_function                                                                       \
+  _ (cli, "usage: cli <vpe-debug-CLI-command>")                                                    \
+  _ (cli_inband, "usage: cli_inband <vpe-debug-CLI-command>")                                      \
+  _ (comment, "usage: comment <ignore-rest-of-line>")                                              \
+  _ (dump_macro_table, "usage: dump_macro_table ")                                                 \
+  _ (dump_msg_api_table, "usage: dump_msg_api_table")                                              \
+  _ (elog_setup, "usage: elog_setup [nevents, default 128K]")                                      \
+  _ (elog_disable, "usage: elog_disable")                                                          \
+  _ (elog_enable, "usage: elog_enable")                                                            \
+  _ (elog_save, "usage: elog_save <filename>")                                                     \
+  _ (exec, "usage: exec <vpe-debug-CLI-command>")                                                  \
+  _ (get_msg_id, "usage: get_msg_id name_and_crc")                                                 \
+  _ (echo, "usage: echo <message>")                                                                \
+  _ (help, "usage: help")                                                                          \
+  _ (q, "usage: quit")                                                                             \
+  _ (quit, "usage: quit")                                                                          \
+  _ (set, "usage: set <variable-name> <value>")                                                    \
+  _ (script, "usage: script <file-name>")                                                          \
+  _ (statseg, "usage: statseg")                                                                    \
   _ (unset, "usage: unset <variable-name>")
 
 #define _(N,n)                                  \
@@ -2695,34 +2563,29 @@ _(sock_init_shm, "size <nnn>")						\
         }                                       \
     }
 foreach_vpe_api_reply_msg;
-#if VPP_API_TEST_BUILTIN == 0
 foreach_standalone_reply_msg;
-#endif
 #undef _
+
+/* the messages of memclnt.api have descriptors in vpp, vpp_api_test has its own */
+#define VAT_DESC_REGISTER(n, id)                                                                   \
+  vl_api_desc_register_msg (vlibapi_get_main (), vl_memclnt_api_desc (), #n, id)
 
 void
 vat_api_hookup (vat_main_t * vam)
 {
-#define _(N, n)                                                               \
-  vl_msg_api_config (&(vl_msg_api_msg_config_t){                              \
-    .id = VL_API_##N + 1,                                                     \
-    .name = #n,                                                               \
-    .handler = vl_api_##n##_t_handler_uni,                                    \
-    .endian = vl_api_##n##_t_endian,                                          \
-    .format_fn = vl_api_##n##_t_format,                                       \
-    .size = sizeof (vl_api_##n##_t),                                          \
-    .traced = 1,                                                              \
-    .tojson = vl_api_##n##_t_tojson,                                          \
-    .fromjson = vl_api_##n##_t_fromjson,                                      \
-    .calc_size = vl_api_##n##_t_calc_size,                                    \
-  });
+#define _(N, n)                                                                                    \
+  vl_msg_api_config (&(vl_msg_api_msg_config_t) {                                                  \
+    .id = VL_API_##N + 1,                                                                          \
+    .name = #n,                                                                                    \
+    .handler = vl_api_##n##_t_handler_uni,                                                         \
+    .size = sizeof (vl_api_##n##_t),                                                               \
+    .traced = 1,                                                                                   \
+  });                                                                                              \
+  VAT_DESC_REGISTER (n, VL_API_##N + 1);
   foreach_vpe_api_reply_msg;
-#if VPP_API_TEST_BUILTIN == 0
   foreach_standalone_reply_msg;
-#endif
 #undef _
 
-#if (VPP_API_TEST_BUILTIN==0)
   vl_msg_api_set_first_available_msg_id (VL_MSG_MEMCLNT_LAST + 1);
 
   vam->sw_if_index_by_interface_name = hash_create_string (0, sizeof (uword));
@@ -2730,7 +2593,6 @@ vat_api_hookup (vat_main_t * vam)
   vam->function_by_name = hash_create_string (0, sizeof (uword));
 
   vam->help_by_name = hash_create_string (0, sizeof (uword));
-#endif
 
   /* API messages we can send */
 #define _(n,h) hash_set_mem (vam->function_by_name, #n, api_##n);
@@ -2753,13 +2615,3 @@ vat_api_hookup (vat_main_t * vam)
 #undef _
 }
 
-#if VPP_API_TEST_BUILTIN
-static clib_error_t *
-vat_api_hookup_shim (vlib_main_t * vm)
-{
-  vat_api_hookup (&vat_main);
-  return 0;
-}
-
-VLIB_API_INIT_FUNCTION (vat_api_hookup_shim);
-#endif

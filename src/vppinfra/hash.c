@@ -406,7 +406,7 @@ lookup (void *v, uword key, enum lookup_opcode op,
   if (op == UNSET)
     h->elts -= found_key;
 
-  return &p->direct;
+  return p ? &p->direct : 0;
 }
 
 /* Fetch value of key. */
@@ -764,7 +764,7 @@ hash_format_pair_default (u8 * s, va_list * args)
   hash_pair_t *p = va_arg (*args, hash_pair_t *);
   hash_t *h = hash_header (v);
 
-  s = format (s, "0x%08x", p->key);
+  s = format (s, "0x%08wx", p->key);
   if (hash_value_bytes (h) > 0)
     s =
       format (s, " -> 0x%8U", format_hex_bytes, &p->value[0],
@@ -841,8 +841,7 @@ format_hash (u8 *s, va_list *va)
 
     s = format (s, "  lookup # of compares: ");
     for (i = 1; i < vec_len (occupancy); i++)
-      s = format (s, "%wd: .%03d%c", i,
-		  (1000 * i * occupancy[i]) / hash_elts (v),
+      s = format (s, "%wd: .%03wd%c", i, (1000 * i * occupancy[i]) / hash_elts (v),
 		  i + 1 == vec_len (occupancy) ? '\n' : ' ');
 
     vec_free (occupancy);
@@ -930,7 +929,7 @@ hash_validate (void *v)
 
   CHECK (vec_len (keys) == h->elts);
 
-  vec_free (keys);
 done:
+  vec_free (keys);
   return error;
 }

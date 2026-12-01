@@ -17,6 +17,7 @@ vlib_log_main_t log_main = {
   .unthrottle_time = 3,
   .size = 512,
   .add_to_elog = 0,
+  .timestamp_format = VLIB_LOG_TIMESTAMP_UPTIME,
   .default_rate_limit = 50,
 };
 
@@ -69,7 +70,7 @@ format_vlib_log_class (u8 * s, va_list * args)
   if (sc->name)
     return format (s, "%v/%v", c->name, sc->name);
   else
-    return format (s, "%v", c->name, 0);
+    return format (s, "%v", c->name);
 }
 
 u8 *
@@ -87,6 +88,76 @@ format_indent (u8 * s, va_list * args)
 	  vec_add1 (s, (u8) ' ');
     }
   return s;
+}
+
+u8 *
+format_vlib_log_timestamp (u8 *s, va_list *args)
+{
+  vlib_log_timestamp_format_t fmt = va_arg (*args, vlib_log_timestamp_format_t);
+  f64 t = va_arg (*args, f64);
+  f64 prev = va_arg (*args, f64);
+  vlib_log_main_t *lm = &log_main;
+  f64 wall;
+  time_t sec;
+  struct tm tm;
+  char buf[32];
+
+  switch (fmt)
+    {
+    case VLIB_LOG_TIMESTAMP_LOCAL:
+    case VLIB_LOG_TIMESTAMP_UTC:
+      wall =
+	lm->time_zero_timeval.tv_sec + lm->time_zero_timeval.tv_usec * 1e-6 + (t - lm->time_zero);
+      sec = wall;
+      if (fmt == VLIB_LOG_TIMESTAMP_LOCAL)
+	localtime_r (&sec, &tm);
+      else
+	gmtime_r (&sec, &tm);
+      strftime (buf, sizeof (buf), "%Y-%m-%d %H:%M:%S", &tm);
+      return format (s, "%s.%06u%s", buf, (u32) ((wall - sec) * 1e6),
+		     fmt == VLIB_LOG_TIMESTAMP_UTC ? "Z" : "");
+    case VLIB_LOG_TIMESTAMP_DELTA:
+      snprintf (buf, sizeof (buf), "%13.6f", t - prev);
+      return format (s, "%s", buf);
+    case VLIB_LOG_TIMESTAMP_UPTIME:
+      snprintf (buf, sizeof (buf), "%13.6f", t - lm->time_zero);
+      return format (s, "%s", buf);
+    default:
+      return s;
+    }
+}
+
+uword
+unformat_vlib_log_timestamp_format (unformat_input_t *input, va_list *args)
+{
+  vlib_log_timestamp_format_t *f = va_arg (*args, vlib_log_timestamp_format_t *);
+
+#define _(uc, lc)                                                                                  \
+  if (unformat (input, #lc))                                                                       \
+    {                                                                                              \
+      *f = VLIB_LOG_TIMESTAMP_##uc;                                                                \
+      return 1;                                                                                    \
+    }
+  foreach_vlib_log_timestamp_format
+#undef _
+
+    return 0;
+}
+
+u8 *
+format_vlib_log_timestamp_format (u8 *s, va_list *args)
+{
+  vlib_log_timestamp_format_t f = va_arg (*args, vlib_log_timestamp_format_t);
+
+  switch (f)
+    {
+#define _(uc, lc)                                                                                  \
+  case VLIB_LOG_TIMESTAMP_##uc:                                                                    \
+    return format (s, #lc);
+      foreach_vlib_log_timestamp_format
+#undef _
+    }
+  return format (s, "unknown");
 }
 
 static int
@@ -162,10 +233,18 @@ vlib_log_va (vlib_log_level_t level, vlib_log_class_t class, char *fmt,
       int indent = 0;
       int with_colors = (unix_main.flags & UNIX_FLAG_NOCOLOR) == 0;
       u8 *fmt;
+      if (lm->timestamp_format != VLIB_LOG_TIMESTAMP_NONE)
+	{
+	  l = format (l, "%U ", format_vlib_log_timestamp, lm->timestamp_format, t,
+		      lm->last_stderr_time);
+	  lm->last_stderr_time = t;
+	}
       if (with_colors)
 	{
+	  u32 len = vec_len (l);
+
 	  l = format (l, "\x1b[%um", 90 + colors[level]);
-	  indent = vec_len (l);
+	  indent = vec_len (l) - len;
 	}
       fmt = format (0, "%%-%uU [%%-6U]: ", lm->max_class_name_length);
       vec_terminate_c_string (fmt);
@@ -380,6 +459,7 @@ vlib_log_init (vlib_main_t *vm)
 
   gettimeofday (&lm->time_zero_timeval, 0);
   lm->time_zero = vlib_time_now (vm);
+  lm->last_stderr_time = lm->time_zero;
 
   log_size_validate (lm);
 
@@ -409,19 +489,67 @@ vlib_log_init (vlib_main_t *vm)
   return 0;
 }
 
+static const cli_choice_t log_level_choices[] = {
+#define _(uc, lc) { #lc, 0, VLIB_LOG_LEVEL_##uc },
+  foreach_vlib_log_level
+#undef _
+  {},
+};
+
+static const cli_choice_t log_timestamp_choices[] = {
+#define _(uc, lc) { #lc, 0, VLIB_LOG_TIMESTAMP_##uc },
+  foreach_vlib_log_timestamp_format
+#undef _
+  {},
+};
+
+/* log class, the value is the index of the class */
+static u8 *
+parse_log_class (const cli_arg_t *a, u8 *tok, cli_value_t *v)
+{
+  vlib_log_class_data_t *c;
+
+  vec_foreach (c, log_main.classes)
+    if (vec_is_equal (c->name, tok))
+      {
+	v->index = c - log_main.classes;
+	return 0;
+      }
+  return format (0, "unknown log class '%v'", tok);
+}
+
+static void
+complete_log_class (const cli_arg_t *a, u8 *prefix, cli_candidate_t **out)
+{
+  vlib_log_class_data_t *c;
+
+  vec_foreach (c, log_main.classes)
+    if (vec_len (c->name) >= vec_len (prefix) && memcmp (c->name, prefix, vec_len (prefix)) == 0)
+      {
+	cli_candidate_t *cand;
+
+	vec_add2 (*out, cand, 1);
+	cand->text = vec_dup (c->name);
+      }
+}
+
+CLIB_CLI_TYPE (cli_type_log_class) = {
+  .name = "log-class",
+  .help = "logging class",
+  .parse = parse_log_class,
+  .complete = complete_log_class,
+};
+
 static clib_error_t *
-show_log (vlib_main_t * vm,
-	  unformat_input_t * input, vlib_cli_command_t * cmd)
+show_log (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   clib_error_t *error = 0;
   vlib_log_main_t *lm = &log_main;
   vlib_log_entry_t *e, *entries;
   int i = last_log_entry ();
   int count;
-  f64 time_offset;
-
-  time_offset = (f64) lm->time_zero_timeval.tv_sec
-    + (((f64) lm->time_zero_timeval.tv_usec) * 1e-6) - lm->time_zero;
+  f64 prev = lm->time_zero;
+  vlib_log_timestamp_format_t tf = cli_u64 (ctx, "time-format", lm->timestamp_format);
 
   CLIB_SPINLOCK_LOCK (lm->lock);
   count = lm->count;
@@ -431,9 +559,12 @@ show_log (vlib_main_t * vm,
   while (count--)
     {
       e = vec_elt_at_index (entries, i);
-      vlib_cli_output (vm, "%U %-10U %-14U %v", format_time_float, NULL,
-		       e->timestamp + time_offset, format_vlib_log_level,
+      u8 *ts = format (0, "%U", format_vlib_log_timestamp, tf, e->timestamp, prev);
+
+      vlib_cli_output (vm, "%v%s%-10U %-14U %v", ts, vec_len (ts) ? " " : "", format_vlib_log_level,
 		       e->level, format_vlib_log_class, e->class, e->string);
+      vec_free (ts);
+      prev = e->timestamp;
       i = (i + 1) % lm->size;
     }
 
@@ -442,15 +573,35 @@ show_log (vlib_main_t * vm,
   return error;
 }
 
+static clib_error_t *
+set_log_timestamp (vlib_main_t *vm, cli_ctx_t *ctx)
+{
+  log_main.timestamp_format = cli_index (ctx, "format");
+  return 0;
+}
+
+VLIB_CLI_COMMAND (cli_set_log_timestamp, static) = {
+  .path = "set logging timestamp",
+  .short_help = "Set the format of the timestamps of the log",
+  .args = CLI_ARGS (CLI_ENUM ("format", 0, { "none", "no timestamps", VLIB_LOG_TIMESTAMP_NONE },
+			      { "local", "local time", VLIB_LOG_TIMESTAMP_LOCAL },
+			      { "utc", "UTC time", VLIB_LOG_TIMESTAMP_UTC },
+			      { "delta", "time since the previous entry",
+				VLIB_LOG_TIMESTAMP_DELTA },
+			      { "uptime", "time since start", VLIB_LOG_TIMESTAMP_UPTIME })),
+  .handler = set_log_timestamp,
+};
+
 VLIB_CLI_COMMAND (cli_show_log, static) = {
   .path = "show logging",
-  .short_help = "show logging",
-  .function = show_log,
+  .short_help = "Show the log",
+  .args = CLI_ARGS (CLI_OPT_KEYWORD ("time-format", cli_type_enum, .choices = log_timestamp_choices,
+				     .help = "format of the timestamps")),
+  .handler = show_log,
 };
 
 static clib_error_t *
-show_log_config (vlib_main_t * vm,
-		 unformat_input_t * input, vlib_cli_command_t * cmd)
+show_log_config (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   clib_error_t *error = 0;
   vlib_log_main_t *lm = &log_main;
@@ -465,8 +616,9 @@ show_log_config (vlib_main_t * vm,
 		   format_vlib_log_level, lm->default_syslog_log_level);
   vlib_cli_output (vm, "%-20s %U", "  Kmsg Log Level:", format_vlib_log_level,
 		   lm->default_kmsg_log_level);
-  vlib_cli_output (vm, "%-20s %u msgs/sec", "  Rate Limit:",
-		   lm->default_rate_limit);
+  vlib_cli_output (vm, "%-20s %U", "  Timestamp:", format_vlib_log_timestamp_format,
+		   lm->timestamp_format);
+  vlib_cli_output (vm, "%-20s %u msgs/sec", "  Rate Limit:", lm->default_rate_limit);
   vlib_cli_output (vm, "\n");
   vlib_cli_output (vm, "%-22s %-14s %-14s %-14s %s", "Class/Subclass", "Level", "Syslog Level",
 		   "Kmsg Log Level", "Rate Limit");
@@ -490,12 +642,11 @@ show_log_config (vlib_main_t * vm,
 VLIB_CLI_COMMAND (cli_show_log_config, static) = {
   .path = "show logging configuration",
   .short_help = "show logging configuration",
-  .function = show_log_config,
+  .handler = show_log_config,
 };
 
 static clib_error_t *
-clear_log (vlib_main_t * vm,
-	   unformat_input_t * input, vlib_cli_command_t * cmd)
+clear_log (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   clib_error_t *error = 0;
   vlib_log_main_t *lm = &log_main;
@@ -523,7 +674,7 @@ clear_log (vlib_main_t * vm,
 VLIB_CLI_COMMAND (cli_clear_log, static) = {
   .path = "clear logging",
   .short_help = "clear logging",
-  .function = clear_log,
+  .handler = clear_log,
 };
 
 static uword
@@ -551,84 +702,19 @@ done:
   return rv;
 }
 
-static uword
-unformat_vlib_log_class (unformat_input_t * input, va_list * args)
-{
-  vlib_log_class_data_t **class = va_arg (*args, vlib_log_class_data_t **);
-  uword rv = 0;
-  u8 *class_str = NULL;
-  vlib_log_main_t *lm = &log_main;
-  if (unformat (input, "%v", &class_str))
-    {
-      vlib_log_class_data_t *cdata;
-      vec_foreach (cdata, lm->classes)
-      {
-	if (vec_is_equal (cdata->name, class_str))
-	  {
-	    *class = cdata;
-	    rv = 1;
-	    break;
-	  }
-      }
-    }
-  vec_free (class_str);
-  return rv;
-}
-
 static clib_error_t *
-set_log_class (vlib_main_t * vm,
-	       unformat_input_t * input, vlib_cli_command_t * cmd)
+set_log_class (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
   clib_error_t *rv = NULL;
-  int rate_limit;
-  bool set_rate_limit = false;
-  bool set_level = false;
-  bool set_syslog_level = false;
-  bool set_kmsg_level = false;
-  vlib_log_level_t level;
-  vlib_log_level_t syslog_level;
-  vlib_log_level_t kmsg_level;
-
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  vlib_log_class_data_t *class = NULL;
-  if (!unformat (line_input, "%U", unformat_vlib_log_class, &class))
-    {
-      return clib_error_return (0, "unknown log class `%U'",
-				format_unformat_error, line_input);
-    }
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "rate-limit %d", &rate_limit))
-	{
-	  set_rate_limit = true;
-	}
-      else
-	if (unformat
-	    (line_input, "level %U", unformat_vlib_log_level, &level))
-	{
-	  set_level = true;
-	}
-      else
-	if (unformat
-	    (line_input, "syslog-level %U", unformat_vlib_log_level,
-	     &syslog_level))
-	{
-	  set_syslog_level = true;
-	}
-      else if (unformat (line_input, "kmsg-level %U", unformat_vlib_log_level, &kmsg_level))
-	{
-	  set_kmsg_level = true;
-	}
-      else
-	{
-	  return clib_error_return (0, "unknown input `%U'",
-				    format_unformat_error, line_input);
-	}
-    }
+  vlib_log_class_data_t *class = vec_elt_at_index (log_main.classes, cli_index (ctx, "class"));
+  int rate_limit = cli_u64 (ctx, "rate-limit", 0);
+  bool set_rate_limit = cli_flag (ctx, "rate-limit");
+  bool set_level = cli_flag (ctx, "level");
+  bool set_syslog_level = cli_flag (ctx, "syslog-level");
+  bool set_kmsg_level = cli_flag (ctx, "kmsg-level");
+  vlib_log_level_t level = cli_index (ctx, "level");
+  vlib_log_level_t syslog_level = cli_index (ctx, "syslog-level");
+  vlib_log_level_t kmsg_level = cli_index (ctx, "kmsg-level");
 
   if (set_level)
     {
@@ -668,151 +754,76 @@ set_log_class (vlib_main_t * vm,
 
 VLIB_CLI_COMMAND (cli_set_log, static) = {
   .path = "set logging class",
-  .short_help = "set logging class <class> [rate-limit <int>] "
-		"[level <level>] [syslog-level <level>] [kmsg-level <level>]",
-  .function = set_log_class,
+  .short_help = "Set the rate limit and the levels of a logging class",
+  .args = CLI_ARGS (CLI_VALUE ("class", cli_type_log_class),
+		    CLI_OPT_KEYWORD ("rate-limit", cli_type_u32, .help = "messages per second"),
+		    CLI_OPT_KEYWORD ("level", cli_type_enum, .choices = log_level_choices),
+		    CLI_OPT_KEYWORD ("syslog-level", cli_type_enum, .choices = log_level_choices),
+		    CLI_OPT_KEYWORD ("kmsg-level", cli_type_enum, .choices = log_level_choices)),
+  .handler = set_log_class,
 };
 
 static clib_error_t *
-set_log_unth_time (vlib_main_t * vm,
-		   unformat_input_t * input, vlib_cli_command_t * cmd)
+set_log_unth_time (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  clib_error_t *rv = NULL;
-  int unthrottle_time;
-  vlib_log_main_t *lm = &log_main;
+  log_main.unthrottle_time = cli_get (ctx, "time")->f64 + 0.5;
 
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "%d", &unthrottle_time))
-	lm->unthrottle_time = unthrottle_time;
-      else
-	return clib_error_return (0, "unknown input `%U'",
-				  format_unformat_error, line_input);
-    }
-
-  return rv;
+  return 0;
 }
 
 VLIB_CLI_COMMAND (cli_set_log_params, static) = {
   .path = "set logging unthrottle-time",
-  .short_help = "set logging unthrottle-time <int>",
-  .function = set_log_unth_time,
+  .short_help = "Set the time after which a rate limited class logs again",
+  .args = CLI_ARGS (CLI_VALUE ("time", cli_type_duration, .help = "whole seconds, rounded")),
+  .handler = set_log_unth_time,
 };
 
 static clib_error_t *
-set_log_size (vlib_main_t * vm,
-	      unformat_input_t * input, vlib_cli_command_t * cmd)
+set_log_size (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  clib_error_t *rv = NULL;
-  int size;
   vlib_log_main_t *lm = &log_main;
 
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
+  lm->size = cli_u64 (ctx, "size", 0);
+  log_size_validate (lm);
 
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "%d", &size))
-	{
-	  lm->size = size;
-	  log_size_validate (lm);
-	}
-      else
-	return clib_error_return (0, "unknown input `%U'",
-				  format_unformat_error, line_input);
-    }
-
-  return rv;
+  return 0;
 }
 
 VLIB_CLI_COMMAND (cli_set_log_size, static) = {
   .path = "set logging size",
-  .short_help = "set logging size <int>",
-  .function = set_log_size,
+  .short_help = "Set the number of entries of the log",
+  .args = CLI_ARGS (CLI_VALUE ("size", cli_type_u32, .help = "number of entries")),
+  .handler = set_log_size,
 };
 
-static uword
-unformat_vlib_log_subclass (unformat_input_t * input, va_list * args)
-{
-  vlib_log_class_data_t *class = va_arg (*args, vlib_log_class_data_t *);
-  vlib_log_subclass_data_t **subclass =
-    va_arg (*args, vlib_log_subclass_data_t **);
-  uword rv = 0;
-  u8 *subclass_str = NULL;
-  if (unformat (input, "%v", &subclass_str))
-    {
-      vlib_log_subclass_data_t *scdata;
-      vec_foreach (scdata, class->subclasses)
-      {
-	if (vec_is_equal (scdata->name, subclass_str))
-	  {
-	    rv = 1;
-	    *subclass = scdata;
-	    break;
-	  }
-      }
-    }
-  vec_free (subclass_str);
-  return rv;
-}
-
 static clib_error_t *
-test_log_class_subclass (vlib_main_t * vm,
-			 unformat_input_t * input, vlib_cli_command_t * cmd)
+test_log_class_subclass (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
+  vlib_log_class_data_t *class = vec_elt_at_index (log_main.classes, cli_index (ctx, "class"));
+  vlib_log_subclass_data_t *subclass = 0, *sc;
+  vlib_log_level_t level = cli_index (ctx, "level");
+  cli_value_t *message = cli_get (ctx, "message");
+  u8 *name = cli_get (ctx, "subclass")->str;
 
-  vlib_log_class_data_t *class = NULL;
-  vlib_log_subclass_data_t *subclass = NULL;
-  vlib_log_level_t level;
-  if (unformat (line_input, "%U", unformat_vlib_log_level, &level))
-    {
-      if (unformat (line_input, "%U", unformat_vlib_log_class, &class))
-	{
-	  if (unformat
-	      (line_input, "%U", unformat_vlib_log_subclass, class,
-	       &subclass))
-	    {
-	      vlib_log (level,
-			(class->index << 16) | (subclass->index), "%U",
-			format_unformat_input, line_input);
-	    }
-	  else
-	    {
-	      return clib_error_return (0,
-					"unknown log subclass near beginning of `%U'",
-					format_unformat_error, line_input);
-	    }
-	}
-      else
-	{
-	  return clib_error_return (0,
-				    "unknown log class near beginning of `%U'",
-				    format_unformat_error, line_input);
-	}
-    }
-  else
-    {
-      return clib_error_return (0, "unknown log level near beginning of `%U'",
-				format_unformat_error, line_input);
-    }
+  vec_foreach (sc, class->subclasses)
+    if (vec_is_equal (sc->name, name))
+      subclass = sc;
+
+  if (!subclass)
+    return clib_error_return (0, "unknown log subclass '%v'", name);
+
+  vlib_log (level, (class->index << 16) | (subclass->index), "%v", message ? message->str : 0);
   return 0;
 }
 
 VLIB_CLI_COMMAND (cli_test_log, static) = {
   .path = "test log",
-  .short_help = "test log <level> <class> <subclass> <message>",
-  .function = test_log_class_subclass,
+  .short_help = "Log a message",
+  .args = CLI_ARGS (CLI_VALUE ("level", cli_type_enum, .choices = log_level_choices),
+		    CLI_VALUE ("class", cli_type_log_class),
+		    CLI_VALUE ("subclass", cli_type_string),
+		    CLI_VALUE ("message", cli_type_rest, .flags = CLI_F_OPTIONAL)),
+  .handler = test_log_class_subclass,
 };
 
 static clib_error_t *
@@ -878,6 +889,9 @@ log_config (vlib_main_t * vm, unformat_input_t * input)
 	;
       else if (unformat (input, "default-kmsg-log-level %U", unformat_vlib_log_level,
 			 &lm->default_kmsg_log_level))
+	;
+      else if (unformat (input, "timestamp %U", unformat_vlib_log_timestamp_format,
+			 &lm->timestamp_format))
 	;
       else if (unformat (input, "add-to-elog"))
 	lm->add_to_elog = 1;

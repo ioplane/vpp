@@ -249,6 +249,10 @@ mhash_set_mem (mhash_t * h, void *key, uword * new_value, uword * old_value)
 	heap_alloc (h->key_vector_or_heap, n_key_bytes + sizeof (sk[0]),
 		    handle);
 
+      /* heap_alloc returns ~0 on failure (e.g. heap max length exceeded). */
+      if (i == ~0)
+	return ~0;
+
       sk = (void *) (h->key_vector_or_heap + i);
       sk->heap_handle = handle;
       sk->vec.len = n_key_bytes;
@@ -388,11 +392,10 @@ format_mhash (u8 *s, va_list *va)
   if (mhash_key_vector_is_heap (h))
     s = format (s, "  %U", format_heap, h->key_vector_or_heap, verbose);
   else
-    s = format (s, "  keys %wd elts, %wd size, %wd free, %wd bytes used\n",
-		vec_len (h->key_vector_or_heap) / h->n_key_bytes,
-		h->n_key_bytes, vec_len (h->key_vector_free_indices),
-		vec_bytes (h->key_vector_or_heap) +
-		  vec_bytes (h->key_vector_free_indices));
+    s = format (s, "  keys %u elts, %u size, %u free, %wd bytes used\n",
+		vec_len (h->key_vector_or_heap) / h->n_key_bytes, h->n_key_bytes,
+		vec_len (h->key_vector_free_indices),
+		vec_bytes (h->key_vector_or_heap) + vec_bytes (h->key_vector_free_indices));
   s = format (s, "  %U", format_hash, h->hash, verbose);
 
   return s;

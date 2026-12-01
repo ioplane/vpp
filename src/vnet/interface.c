@@ -186,16 +186,16 @@ unserialize_vnet_interface_state (serialize_main_t * m, va_list * va)
 
   vec_unserialize (m, &sts, unserialize_vec_vnet_sw_hw_interface_state);
   vec_foreach (st, sts)
-    vnet_sw_interface_set_flags_helper (vnm, st->sw_hw_if_index, st->flags,
-					/* no distribute */ 0);
+    vnet_error_report (vnet_sw_interface_set_flags_helper (vnm, st->sw_hw_if_index, st->flags,
+							   /* no distribute */ 0));
   vec_free (sts);
 
   vec_unserialize (m, &sts, unserialize_vec_vnet_sw_hw_interface_state);
   vec_foreach (st, sts)
   {
-    vnet_hw_interface_set_flags_helper
-      (vnm, st->sw_hw_if_index, vnet_sw_interface_flags_to_hw (st->flags),
-       /* no distribute */ 0);
+    vnet_error_report (vnet_hw_interface_set_flags_helper (
+      vnm, st->sw_hw_if_index, vnet_sw_interface_flags_to_hw (st->flags),
+      /* no distribute */ 0));
   }
   vec_free (sts);
 }
@@ -282,7 +282,7 @@ vnet_hw_interface_set_flags_helper (vnet_main_t * vnm, u32 hw_if_index,
 
   /* Call hardware interface add/del callbacks. */
   if (is_create)
-    call_hw_interface_add_del_callbacks (vnm, hw_if_index, is_create);
+    vnet_error_report (call_hw_interface_add_del_callbacks (vnm, hw_if_index, is_create));
 
   /* Already in the desired state? */
   if (!is_create && (hi->flags & mask) == flags)
@@ -448,10 +448,8 @@ vnet_sw_interface_set_flags_helper (vnet_main_t * vnm, u32 sw_if_index,
 	  /* Admin down implies link down. */
 	  if (!(flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP)
 	      && (hi->flags & VNET_HW_INTERFACE_FLAG_LINK_UP))
-	    vnet_hw_interface_set_flags_helper (vnm, si->hw_if_index,
-						hi->flags &
-						~VNET_HW_INTERFACE_FLAG_LINK_UP,
-						helper_flags);
+	    vnet_error_report (vnet_hw_interface_set_flags_helper (
+	      vnm, si->hw_if_index, hi->flags & ~VNET_HW_INTERFACE_FLAG_LINK_UP, helper_flags));
 	  vnet_hw_if_update_runtime_data (vnm, si->hw_if_index);
 	}
     }
@@ -494,7 +492,7 @@ vnet_sw_interface_admin_up (vnet_main_t * vnm, u32 sw_if_index)
   if (!(flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP))
     {
       flags |= VNET_SW_INTERFACE_FLAG_ADMIN_UP;
-      vnet_sw_interface_set_flags (vnm, sw_if_index, flags);
+      vnet_error_report (vnet_sw_interface_set_flags (vnm, sw_if_index, flags));
     }
 }
 
@@ -507,7 +505,7 @@ vnet_sw_interface_admin_down (vnet_main_t * vnm, u32 sw_if_index)
   if (flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP)
     {
       flags &= ~(VNET_SW_INTERFACE_FLAG_ADMIN_UP);
-      vnet_sw_interface_set_flags (vnm, sw_if_index, flags);
+      vnet_error_report (vnet_sw_interface_set_flags (vnm, sw_if_index, flags));
     }
 }
 
@@ -614,7 +612,7 @@ vnet_create_sw_interface (vnet_main_t * vnm, vnet_sw_interface_t * template,
       /* undo the work done by vnet_create_sw_interface_no_callbacks() */
       log_err ("create_sw_interface: set flags failed\n  %U",
 	       format_clib_error, error);
-      call_sw_interface_add_del_callbacks (vnm, *sw_if_index, 0);
+      vnet_error_report (call_sw_interface_add_del_callbacks (vnm, *sw_if_index, 0));
       vnet_sw_interface_t *sw =
 	pool_elt_at_index (im->sw_interfaces, *sw_if_index);
       pool_put (im->sw_interfaces, sw);
@@ -645,9 +643,9 @@ vnet_delete_sw_interface (vnet_main_t * vnm, u32 sw_if_index)
 
   /* Bring down interface in case it is up. */
   if (sw->flags != 0)
-    vnet_sw_interface_set_flags (vnm, sw_if_index, /* flags */ 0);
+    vnet_error_report (vnet_sw_interface_set_flags (vnm, sw_if_index, /* flags */ 0));
 
-  call_sw_interface_add_del_callbacks (vnm, sw_if_index, /* is_create */ 0);
+  vnet_error_report (call_sw_interface_add_del_callbacks (vnm, sw_if_index, /* is_create */ 0));
 
   pool_put (im->sw_interfaces, sw);
 }
@@ -670,7 +668,7 @@ vnet_sw_interface_set_mtu (vnet_main_t * vnm, u32 sw_if_index, u32 mtu)
       log_debug ("set_mtu: interface %U, new mtu %u",
 		 format_vnet_sw_if_index_name, vnm, sw_if_index, mtu);
 
-      call_sw_interface_mtu_change_callbacks (vnm, sw_if_index);
+      vnet_error_report (call_sw_interface_mtu_change_callbacks (vnm, sw_if_index));
     }
 }
 
@@ -697,7 +695,7 @@ vnet_sw_interface_set_protocol_mtu (vnet_main_t * vnm, u32 sw_if_index,
 		 format_vnet_sw_if_index_name, vnm, sw_if_index,
 		 mtu[VNET_MTU_L3], mtu[VNET_MTU_IP4], mtu[VNET_MTU_IP6],
 		 mtu[VNET_MTU_MPLS]);
-      call_sw_interface_mtu_change_callbacks (vnm, sw_if_index);
+      vnet_error_report (call_sw_interface_mtu_change_callbacks (vnm, sw_if_index));
     }
 }
 
@@ -762,6 +760,14 @@ vnet_hw_interface_set_mtu (vnet_main_t *vnm, u32 hw_if_index, u32 mtu)
   vnet_hw_interface_t *hi = vnet_get_hw_interface (vnm, hw_if_index);
   return vnet_hw_interface_set_max_frame_size (vnm, hw_if_index,
 					       mtu + hi->frame_overhead);
+}
+
+/* Workers get nodes registered under the barrier only when it is released,
+ * with runtimes copied from main. Until then, only main has them. */
+static_always_inline int
+vnet_hw_if_node_is_on_thread (vlib_main_t *vm, u32 node_index)
+{
+  return node_index < vec_len (vm->node_main.nodes);
 }
 
 static void
@@ -913,6 +919,10 @@ vnet_register_interface (vnet_main_t * vnm,
 	{
 	  vnet_interface_output_runtime_t *rt;
 
+	  if (!vnet_hw_if_node_is_on_thread (this_vlib_main, hw->output_node_index) ||
+	      !vnet_hw_if_node_is_on_thread (this_vlib_main, hw->tx_node_index))
+	    continue;
+
 	  rt =
 	    vlib_node_get_runtime_data (this_vlib_main, hw->output_node_index);
 	  ASSERT (rt->is_deleted == 1);
@@ -936,6 +946,8 @@ vnet_register_interface (vnet_main_t * vnm,
 
       foreach_vlib_main ()
 	{
+	  if (!vnet_hw_if_node_is_on_thread (this_vlib_main, hw->output_node_index))
+	    continue;
 	  nrt = vlib_node_get_runtime (this_vlib_main, hw->output_node_index);
 	  nrt->function = node->function;
 	  vlib_node_runtime_perf_counter (this_vlib_main, nrt, 0, 0, 0,
@@ -955,6 +967,8 @@ vnet_register_interface (vnet_main_t * vnm,
 
       foreach_vlib_main ()
 	{
+	  if (!vnet_hw_if_node_is_on_thread (this_vlib_main, hw->tx_node_index))
+	    continue;
 	  nrt = vlib_node_get_runtime (this_vlib_main, hw->tx_node_index);
 	  nrt->function = node->function;
 	  vlib_node_runtime_perf_counter (this_vlib_main, nrt, 0, 0, 0,
@@ -1055,10 +1069,10 @@ vnet_register_interface (vnet_main_t * vnm,
 
 no_output_nodes:
   /* Call all up/down callbacks with zero flags when interface is created. */
-  vnet_sw_interface_set_flags_helper (vnm, hw->sw_if_index, /* flags */ 0,
-				      VNET_INTERFACE_SET_FLAGS_HELPER_IS_CREATE);
-  vnet_hw_interface_set_flags_helper (vnm, hw_index, /* flags */ 0,
-				      VNET_INTERFACE_SET_FLAGS_HELPER_IS_CREATE);
+  vnet_error_report (vnet_sw_interface_set_flags_helper (
+    vnm, hw->sw_if_index, /* flags */ 0, VNET_INTERFACE_SET_FLAGS_HELPER_IS_CREATE));
+  vnet_error_report (vnet_hw_interface_set_flags_helper (
+    vnm, hw_index, /* flags */ 0, VNET_INTERFACE_SET_FLAGS_HELPER_IS_CREATE));
   return hw_index;
 }
 
@@ -1072,10 +1086,10 @@ vnet_delete_hw_interface (vnet_main_t * vnm, u32 hw_if_index)
 							  hw->dev_class_index);
   /* If it is up, mark it down. */
   if (hw->flags != 0)
-    vnet_hw_interface_set_flags (vnm, hw_if_index, /* flags */ 0);
+    vnet_error_report (vnet_hw_interface_set_flags (vnm, hw_if_index, /* flags */ 0));
 
   /* Call delete callbacks. */
-  call_hw_interface_add_del_callbacks (vnm, hw_if_index, /* is_create */ 0);
+  vnet_error_report (call_hw_interface_add_del_callbacks (vnm, hw_if_index, /* is_create */ 0));
 
   /* delete rx & tx queues */
   vnet_hw_if_unregister_all_rx_queues (vnm, hw_if_index);
@@ -1106,6 +1120,8 @@ vnet_delete_hw_interface (vnet_main_t * vnm, u32 hw_if_index)
 
       foreach_vlib_main ()
 	{
+	  if (!vnet_hw_if_node_is_on_thread (this_vlib_main, hw->output_node_index))
+	    continue;
 	  vnet_interface_output_runtime_t *rt =
 	    vlib_node_get_runtime_data (this_vlib_main, hw->output_node_index);
 
@@ -1403,16 +1419,15 @@ vnet_interface_init (vlib_main_t * vm)
    */
   if (sizeof (b->opaque) != sizeof (vnet_buffer_opaque_t))
     {
-#define _(a) if (sizeof(o->a) > sizeof (o->unused))                     \
-      clib_warning                                                      \
-        ("FATAL: size of opaque union subtype %s is %d (max %d)",       \
-         #a, sizeof(o->a), sizeof (o->unused));
+#define _(a)                                                                                       \
+  if (sizeof (o->a) > sizeof (o->unused))                                                          \
+    clib_warning ("FATAL: size of opaque union subtype %s is %ld (max %ld)", #a, sizeof (o->a),    \
+		  sizeof (o->unused));
       foreach_buffer_opaque_union_subtype;
 #undef _
 
-      return clib_error_return
-	(0, "FATAL: size of vlib buffer opaque %d, size of vnet opaque %d",
-	 sizeof (b->opaque), sizeof (vnet_buffer_opaque_t));
+      return clib_error_return (0, "FATAL: size of vlib buffer opaque %ld, size of vnet opaque %ld",
+				sizeof (b->opaque), sizeof (vnet_buffer_opaque_t));
     }
 
   clib_spinlock_init (&im->sw_if_counter_lock);
@@ -1544,6 +1559,7 @@ vnet_rename_interface (vnet_main_t * vnm, u32 hw_if_index, char *new_name)
   vnet_interface_main_t *im = &vnm->interface_main;
   vlib_main_t *vm = vnm->vlib_main;
   vnet_hw_interface_t *hw;
+  vnet_device_class_t *dev_class;
   u8 *old_name;
   clib_error_t *error = 0;
 
@@ -1564,9 +1580,16 @@ vnet_rename_interface (vnet_main_t * vnm, u32 hw_if_index, char *new_name)
   hash_unset_mem (im->hw_interface_by_name, old_name);
   hash_set_mem (im->hw_interface_by_name, hw->name, hw_if_index);
 
-  /* rename tx/output nodes */
-  vlib_node_rename (vm, hw->tx_node_index, "%v-tx", hw->name);
-  vlib_node_rename (vm, hw->output_node_index, "%v-output", hw->name);
+  /* Rename tx/output nodes only for device classes that registered a
+   * per-interface pair.  Tunnel classes (L2TPv3, VXLAN, PPPoX, ...) create
+   * none and either leave the indices zeroed or point output_node_index at
+   * a shared node, which must keep its canonical name. */
+  dev_class = vnet_get_device_class (vnm, hw->dev_class_index);
+  if (dev_class->tx_function || dev_class->tx_fn_registrations)
+    {
+      vlib_node_rename (vm, hw->tx_node_index, "%v-tx", hw->name);
+      vlib_node_rename (vm, hw->output_node_index, "%v-output", hw->name);
+    }
 
   /* free the old name vector */
   vec_free (old_name);
@@ -1639,7 +1662,7 @@ vnet_hw_interface_change_mac_address_helper (vnet_main_t * vnm,
 	  hw_class = vnet_get_hw_interface_class (vnm, hi->hw_class_index);
 
 	  if (NULL != hw_class->mac_addr_change_function)
-	    hw_class->mac_addr_change_function (hi, old_address, mac_address);
+	    vnet_error_report (hw_class->mac_addr_change_function (hi, old_address, mac_address));
 	}
       else
 	{
@@ -1918,39 +1941,19 @@ collect_detailed_interface_stats_flag_clear (void)
 }
 
 static clib_error_t *
-collect_detailed_interface_stats_cli (vlib_main_t * vm,
-				      unformat_input_t * input,
-				      vlib_cli_command_t * cmd)
+collect_detailed_interface_stats_cli (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  clib_error_t *error = NULL;
+  if (cli_index (ctx, "state"))
+    collect_detailed_interface_stats_flag_set ();
+  else
+    collect_detailed_interface_stats_flag_clear ();
 
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return clib_error_return (0, "expected enable | disable");
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "enable") || unformat (line_input, "on"))
-	collect_detailed_interface_stats_flag_set ();
-      else if (unformat (line_input, "disable")
-	       || unformat (line_input, "off"))
-	collect_detailed_interface_stats_flag_clear ();
-      else
-	{
-	  error = clib_error_return (0, "unknown input `%U'",
-				     format_unformat_error, line_input);
-	  goto done;
-	}
-    }
-
-done:
-  unformat_free (line_input);
-  return error;
+  return 0;
 }
 
 VLIB_CLI_COMMAND (collect_detailed_interface_stats_command, static) = {
   .path = "interface collect detailed-stats",
-  .short_help = "interface collect detailed-stats <enable|disable>",
-  .function = collect_detailed_interface_stats_cli,
+  .short_help = "Enable or disable the detailed interface counters",
+  .args = CLI_ARGS (CLI_VALUE ("state", cli_type_bool, .help = "enable or disable")),
+  .handler = collect_detailed_interface_stats_cli,
 };

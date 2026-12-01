@@ -7,7 +7,7 @@
  */
 
 #include <vnet/vnet.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
 #include <vnet/interface.h>
 #include <vnet/api_errno.h>
@@ -21,7 +21,6 @@
 #include <vnet/ipsec/ipsec_tun.h>
 #include <vnet/ipsec/ipsec_itf.h>
 
-#include <vnet/format_fns.h>
 #include <vnet/ipsec/ipsec.api_enum.h>
 #include <vnet/ipsec/ipsec.api_types.h>
 
@@ -55,9 +54,9 @@ vl_api_ipsec_spd_add_del_t_handler (vl_api_ipsec_spd_add_del_t * mp)
   vl_api_ipsec_spd_add_del_reply_t *rmp;
   int rv;
 
-  rv = ipsec_add_del_spd (vm, ntohl (mp->spd_id), mp->is_add);
+  rv = ipsec_add_del_spd (vm, mp->spd_id, mp->is_add);
 
-  REPLY_MACRO (VL_API_IPSEC_SPD_ADD_DEL_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_SPD_ADD_DEL_REPLY);
 }
 
 static void vl_api_ipsec_interface_add_del_spd_t_handler
@@ -69,16 +68,16 @@ static void vl_api_ipsec_interface_add_del_spd_t_handler
   u32 sw_if_index __attribute__ ((unused));
   u32 spd_id __attribute__ ((unused));
 
-  sw_if_index = ntohl (mp->sw_if_index);
-  spd_id = ntohl (mp->spd_id);
+  sw_if_index = mp->sw_if_index;
+  spd_id = mp->spd_id;
 
-  VALIDATE_SW_IF_INDEX (mp);
+  VALIDATE_SW_IF_INDEX_END (mp);
 
   rv = ipsec_set_interface_spd (vm, sw_if_index, spd_id, mp->is_add);
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO (VL_API_IPSEC_INTERFACE_ADD_DEL_SPD_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_INTERFACE_ADD_DEL_SPD_REPLY);
 }
 
 static void vl_api_ipsec_tunnel_protect_update_t_handler
@@ -90,21 +89,22 @@ static void vl_api_ipsec_tunnel_protect_update_t_handler
   ip_address_t nh;
   int rv;
 
-  sw_if_index = ntohl (mp->tunnel.sw_if_index);
+  sw_if_index = mp->tunnel.sw_if_index;
 
-  VALIDATE_SW_IF_INDEX (&(mp->tunnel));
+  VALIDATE_SW_IF_INDEX_END (&(mp->tunnel));
 
   for (ii = 0; ii < mp->tunnel.n_sa_in; ii++)
-    vec_add1 (sa_ins, ntohl (mp->tunnel.sa_in[ii]));
+    vec_add1 (sa_ins, mp->tunnel.sa_in[ii]);
 
   ip_address_decode2 (&mp->tunnel.nh, &nh);
 
-  rv = ipsec_tun_protect_update (sw_if_index, &nh,
-				 ntohl (mp->tunnel.sa_out), sa_ins);
+  rv = ipsec_tun_protect_update (sw_if_index, &nh, mp->tunnel.sa_out, sa_ins);
+  if (rv)
+    vec_free (sa_ins);
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO (VL_API_IPSEC_TUNNEL_PROTECT_UPDATE_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_TUNNEL_PROTECT_UPDATE_REPLY);
 }
 
 static void vl_api_ipsec_tunnel_protect_del_t_handler
@@ -116,16 +116,16 @@ static void vl_api_ipsec_tunnel_protect_del_t_handler
   u32 sw_if_index;
   int rv;
 
-  sw_if_index = ntohl (mp->sw_if_index);
+  sw_if_index = mp->sw_if_index;
 
-  VALIDATE_SW_IF_INDEX (mp);
+  VALIDATE_SW_IF_INDEX_END (mp);
 
   ip_address_decode2 (&mp->nh, &nh);
   rv = ipsec_tun_protect_del (sw_if_index, &nh);
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO (VL_API_IPSEC_TUNNEL_PROTECT_DEL_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_TUNNEL_PROTECT_DEL_REPLY);
 }
 
 typedef struct ipsec_dump_walk_ctx_t_
@@ -148,22 +148,18 @@ send_ipsec_tunnel_protect_details (index_t itpi, void *arg)
 
   mp = vl_msg_api_alloc (sizeof (*mp) + (sizeof (u32) * itp->itp_n_sa_in));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id =
-    ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_TUNNEL_PROTECT_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_TUNNEL_PROTECT_DETAILS;
   mp->context = ctx->context;
 
-  mp->tun.sw_if_index = htonl (itp->itp_sw_if_index);
+  mp->tun.sw_if_index = itp->itp_sw_if_index;
   ip_address_encode2 (itp->itp_key, &mp->tun.nh);
 
   sa = ipsec_sa_get (itp->itp_out_sa);
-  mp->tun.sa_out = htonl (sa->id);
+  mp->tun.sa_out = sa->id;
   mp->tun.n_sa_in = itp->itp_n_sa_in;
-  FOR_EACH_IPSEC_PROTECT_INPUT_SA(itp, sa,
-  ({
-    mp->tun.sa_in[ii++] = htonl (sa->id);
-  }));
+  FOR_EACH_IPSEC_PROTECT_INPUT_SA (itp, sa, ({ mp->tun.sa_in[ii++] = sa->id; }));
 
-  vl_api_send_msg (ctx->reg, (u8 *) mp);
+  vl_api_send_msg_end (ctx->reg, mp);
 
   return (WALK_CONTINUE);
 }
@@ -184,7 +180,7 @@ vl_api_ipsec_tunnel_protect_dump_t_handler (vl_api_ipsec_tunnel_protect_dump_t
     .context = mp->context,
   };
 
-  sw_if_index = ntohl (mp->sw_if_index);
+  sw_if_index = mp->sw_if_index;
 
   if (~0 == sw_if_index)
     {
@@ -201,8 +197,6 @@ static int
 ipsec_spd_action_decode (vl_api_ipsec_spd_action_t in,
 			 ipsec_policy_action_t * out)
 {
-  in = clib_net_to_host_u32 (in);
-
   switch (in)
     {
 #define _(v,f,s) case IPSEC_API_SPD_ACTION_##f: \
@@ -229,8 +223,8 @@ static void vl_api_ipsec_spd_entry_add_del_t_handler
 
   clib_memset (&p, 0, sizeof (p));
 
-  p.id = ntohl (mp->entry.spd_id);
-  p.priority = ntohl (mp->entry.priority);
+  p.id = mp->entry.spd_id;
+  p.priority = mp->entry.priority;
 
   itype = ip_address_decode (&mp->entry.remote_address_start, &p.raddr.start);
   ip_address_decode (&mp->entry.remote_address_stop, &p.raddr.stop);
@@ -241,10 +235,10 @@ static void vl_api_ipsec_spd_entry_add_del_t_handler
 
   p.protocol =
     mp->entry.protocol ? mp->entry.protocol : IPSEC_POLICY_PROTOCOL_ANY;
-  p.rport.start = ntohs (mp->entry.remote_port_start);
-  p.rport.stop = ntohs (mp->entry.remote_port_stop);
-  p.lport.start = ntohs (mp->entry.local_port_start);
-  p.lport.stop = ntohs (mp->entry.local_port_stop);
+  p.rport.start = mp->entry.remote_port_start;
+  p.rport.stop = mp->entry.remote_port_stop;
+  p.lport.start = mp->entry.local_port_start;
+  p.lport.stop = mp->entry.local_port_stop;
 
   rv = ipsec_spd_action_decode (mp->entry.policy, &p.policy);
 
@@ -258,7 +252,7 @@ static void vl_api_ipsec_spd_entry_add_del_t_handler
       rv = VNET_API_ERROR_UNIMPLEMENTED;
       goto out;
     }
-  p.sa_id = ntohl (mp->entry.sa_id);
+  p.sa_id = mp->entry.sa_id;
   rv =
     ipsec_policy_mk_type (mp->entry.is_outbound, p.is_ipv6, p.policy,
 			  &p.type);
@@ -270,10 +264,7 @@ static void vl_api_ipsec_spd_entry_add_del_t_handler
     goto out;
 
 out:
-  REPLY_MACRO2 (VL_API_IPSEC_SPD_ENTRY_ADD_DEL_REPLY,
-  ({
-    rmp->stat_index = ntohl(stat_index);
-  }));
+  REPLY_MACRO2_END (VL_API_IPSEC_SPD_ENTRY_ADD_DEL_REPLY, ({ rmp->stat_index = stat_index; }));
 }
 
 static void
@@ -292,8 +283,8 @@ vl_api_ipsec_spd_entry_add_del_v2_t_handler (
 
   clib_memset (&p, 0, sizeof (p));
 
-  p.id = ntohl (mp->entry.spd_id);
-  p.priority = ntohl (mp->entry.priority);
+  p.id = mp->entry.spd_id;
+  p.priority = mp->entry.priority;
 
   itype = ip_address_decode (&mp->entry.remote_address_start, &p.raddr.start);
   ip_address_decode (&mp->entry.remote_address_stop, &p.raddr.stop);
@@ -303,10 +294,10 @@ vl_api_ipsec_spd_entry_add_del_v2_t_handler (
   p.is_ipv6 = (itype == IP46_TYPE_IP6);
 
   p.protocol = mp->entry.protocol;
-  p.rport.start = ntohs (mp->entry.remote_port_start);
-  p.rport.stop = ntohs (mp->entry.remote_port_stop);
-  p.lport.start = ntohs (mp->entry.local_port_start);
-  p.lport.stop = ntohs (mp->entry.local_port_stop);
+  p.rport.start = mp->entry.remote_port_start;
+  p.rport.stop = mp->entry.remote_port_stop;
+  p.lport.start = mp->entry.local_port_start;
+  p.lport.stop = mp->entry.local_port_stop;
 
   rv = ipsec_spd_action_decode (mp->entry.policy, &p.policy);
 
@@ -320,7 +311,7 @@ vl_api_ipsec_spd_entry_add_del_v2_t_handler (
       rv = VNET_API_ERROR_UNIMPLEMENTED;
       goto out;
     }
-  p.sa_id = ntohl (mp->entry.sa_id);
+  p.sa_id = mp->entry.sa_id;
   rv =
     ipsec_policy_mk_type (mp->entry.is_outbound, p.is_ipv6, p.policy, &p.type);
   if (rv)
@@ -331,8 +322,7 @@ vl_api_ipsec_spd_entry_add_del_v2_t_handler (
     goto out;
 
 out:
-  REPLY_MACRO2 (VL_API_IPSEC_SPD_ENTRY_ADD_DEL_V2_REPLY,
-		({ rmp->stat_index = ntohl (stat_index); }));
+  REPLY_MACRO2_END (VL_API_IPSEC_SPD_ENTRY_ADD_DEL_V2_REPLY, ({ rmp->stat_index = stat_index; }));
 }
 
 static void vl_api_ipsec_sad_entry_add_del_t_handler
@@ -355,13 +345,13 @@ static void vl_api_ipsec_sad_entry_add_del_t_handler
   };
   int rv;
 
-  id = ntohl (mp->entry.sad_id);
+  id = mp->entry.sad_id;
   if (!mp->is_add)
     {
       rv = ipsec_sa_unlock_id (id);
       goto out;
     }
-  spi = ntohl (mp->entry.spi);
+  spi = mp->entry.spi;
 
   rv = ipsec_proto_decode (mp->entry.protocol, &proto);
 
@@ -386,16 +376,12 @@ static void vl_api_ipsec_sad_entry_add_del_t_handler
   ip_address_decode2 (&mp->entry.tunnel_src, &tun.t_src);
   ip_address_decode2 (&mp->entry.tunnel_dst, &tun.t_dst);
 
-  rv = ipsec_sa_add_and_lock (
-    id, spi, proto, crypto_alg, &crypto_key, integ_alg, &integ_key, flags,
-    mp->entry.salt, htons (mp->entry.udp_src_port),
-    htons (mp->entry.udp_dst_port), 0, &tun, &sa_index);
+  rv = ipsec_sa_add_and_lock (id, spi, proto, crypto_alg, &crypto_key, integ_alg, &integ_key, flags,
+			      htonl (mp->entry.salt), mp->entry.udp_src_port,
+			      mp->entry.udp_dst_port, 0, &tun, &sa_index);
 
 out:
-  REPLY_MACRO2 (VL_API_IPSEC_SAD_ENTRY_ADD_DEL_REPLY,
-  {
-    rmp->stat_index = htonl (sa_index);
-  });
+  REPLY_MACRO2_END (VL_API_IPSEC_SAD_ENTRY_ADD_DEL_REPLY, { rmp->stat_index = sa_index; });
 }
 
 static void vl_api_ipsec_sad_entry_add_del_v2_t_handler
@@ -415,18 +401,18 @@ static void vl_api_ipsec_sad_entry_add_del_v2_t_handler
     .t_encap_decap_flags = TUNNEL_ENCAP_DECAP_FLAG_NONE,
     .t_dscp = 0,
     .t_mode = TUNNEL_MODE_P2P,
-    .t_table_id = htonl (mp->entry.tx_table_id),
+    .t_table_id = mp->entry.tx_table_id,
     .t_hop_limit = 255,
   };
 
-  id = ntohl (mp->entry.sad_id);
+  id = mp->entry.sad_id;
   if (!mp->is_add)
     {
       rv = ipsec_sa_unlock_id (id);
       goto out;
     }
 
-  spi = ntohl (mp->entry.spi);
+  spi = mp->entry.spi;
 
   rv = ipsec_proto_decode (mp->entry.protocol, &proto);
 
@@ -458,16 +444,12 @@ static void vl_api_ipsec_sad_entry_add_del_v2_t_handler
   ip_address_decode2 (&mp->entry.tunnel_src, &tun.t_src);
   ip_address_decode2 (&mp->entry.tunnel_dst, &tun.t_dst);
 
-  rv = ipsec_sa_add_and_lock (
-    id, spi, proto, crypto_alg, &crypto_key, integ_alg, &integ_key, flags,
-    mp->entry.salt, htons (mp->entry.udp_src_port),
-    htons (mp->entry.udp_dst_port), 0, &tun, &sa_index);
+  rv = ipsec_sa_add_and_lock (id, spi, proto, crypto_alg, &crypto_key, integ_alg, &integ_key, flags,
+			      htonl (mp->entry.salt), mp->entry.udp_src_port,
+			      mp->entry.udp_dst_port, 0, &tun, &sa_index);
 
 out:
-  REPLY_MACRO2 (VL_API_IPSEC_SAD_ENTRY_ADD_DEL_V2_REPLY,
-  {
-    rmp->stat_index = htonl (sa_index);
-  });
+  REPLY_MACRO2_END (VL_API_IPSEC_SAD_ENTRY_ADD_DEL_V2_REPLY, { rmp->stat_index = sa_index; });
 }
 
 static int
@@ -483,8 +465,8 @@ ipsec_sad_entry_add_v3 (const vl_api_ipsec_sad_entry_v3_t *entry,
   tunnel_t tun = { 0 };
   int rv;
 
-  id = ntohl (entry->sad_id);
-  spi = ntohl (entry->spi);
+  id = entry->sad_id;
+  spi = entry->spi;
 
   rv = ipsec_proto_decode (entry->protocol, &proto);
 
@@ -514,10 +496,9 @@ ipsec_sad_entry_add_v3 (const vl_api_ipsec_sad_entry_v3_t *entry,
   ipsec_key_decode (&entry->crypto_key, &crypto_key);
   ipsec_key_decode (&entry->integrity_key, &integ_key);
 
-  return ipsec_sa_add_and_lock (
-    id, spi, proto, crypto_alg, &crypto_key, integ_alg, &integ_key, flags,
-    entry->salt, htons (entry->udp_src_port), htons (entry->udp_dst_port), 0,
-    &tun, sa_index);
+  return ipsec_sa_add_and_lock (id, spi, proto, crypto_alg, &crypto_key, integ_alg, &integ_key,
+				flags, htonl (entry->salt), entry->udp_src_port,
+				entry->udp_dst_port, 0, &tun, sa_index);
 }
 
 static void
@@ -528,7 +509,7 @@ vl_api_ipsec_sad_entry_add_del_v3_t_handler (
   u32 id, sa_index = ~0;
   int rv;
 
-  id = ntohl (mp->entry.sad_id);
+  id = mp->entry.sad_id;
 
   if (!mp->is_add)
     {
@@ -539,8 +520,7 @@ vl_api_ipsec_sad_entry_add_del_v3_t_handler (
       rv = ipsec_sad_entry_add_v3 (&mp->entry, &sa_index);
     }
 
-  REPLY_MACRO2 (VL_API_IPSEC_SAD_ENTRY_ADD_DEL_V3_REPLY,
-		{ rmp->stat_index = htonl (sa_index); });
+  REPLY_MACRO2_END (VL_API_IPSEC_SAD_ENTRY_ADD_DEL_V3_REPLY, { rmp->stat_index = sa_index; });
 }
 
 static int
@@ -556,8 +536,8 @@ ipsec_sad_entry_add_v4 (const vl_api_ipsec_sad_entry_v4_t *entry,
   tunnel_t tun = { 0 };
   int rv;
 
-  id = ntohl (entry->sad_id);
-  spi = ntohl (entry->spi);
+  id = entry->sad_id;
+  spi = entry->spi;
 
   rv = ipsec_proto_decode (entry->protocol, &proto);
 
@@ -588,9 +568,8 @@ ipsec_sad_entry_add_v4 (const vl_api_ipsec_sad_entry_v4_t *entry,
   ipsec_key_decode (&entry->integrity_key, &integ_key);
 
   return ipsec_sa_add_and_lock (
-    id, spi, proto, crypto_alg, &crypto_key, integ_alg, &integ_key, flags,
-    entry->salt, htons (entry->udp_src_port), htons (entry->udp_dst_port),
-    ntohl (entry->anti_replay_window_size), &tun, sa_index);
+    id, spi, proto, crypto_alg, &crypto_key, integ_alg, &integ_key, flags, htonl (entry->salt),
+    entry->udp_src_port, entry->udp_dst_port, entry->anti_replay_window_size, &tun, sa_index);
 }
 
 static void
@@ -599,9 +578,9 @@ vl_api_ipsec_sad_entry_del_t_handler (vl_api_ipsec_sad_entry_del_t *mp)
   vl_api_ipsec_sad_entry_del_reply_t *rmp;
   int rv;
 
-  rv = ipsec_sa_unlock_id (ntohl (mp->id));
+  rv = ipsec_sa_unlock_id (mp->id);
 
-  REPLY_MACRO (VL_API_IPSEC_SAD_ENTRY_DEL_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_SAD_ENTRY_DEL_REPLY);
 }
 
 static void
@@ -613,8 +592,7 @@ vl_api_ipsec_sad_entry_add_t_handler (vl_api_ipsec_sad_entry_add_t *mp)
 
   rv = ipsec_sad_entry_add_v3 (&mp->entry, &sa_index);
 
-  REPLY_MACRO2 (VL_API_IPSEC_SAD_ENTRY_ADD_REPLY,
-		{ rmp->stat_index = htonl (sa_index); });
+  REPLY_MACRO2_END (VL_API_IPSEC_SAD_ENTRY_ADD_REPLY, { rmp->stat_index = sa_index; });
 }
 
 static void
@@ -626,8 +604,7 @@ vl_api_ipsec_sad_entry_add_v2_t_handler (vl_api_ipsec_sad_entry_add_v2_t *mp)
 
   rv = ipsec_sad_entry_add_v4 (&mp->entry, &sa_index);
 
-  REPLY_MACRO2 (VL_API_IPSEC_SAD_ENTRY_ADD_V2_REPLY,
-		{ rmp->stat_index = htonl (sa_index); });
+  REPLY_MACRO2_END (VL_API_IPSEC_SAD_ENTRY_ADD_V2_REPLY, { rmp->stat_index = sa_index; });
 }
 
 static void
@@ -638,7 +615,7 @@ vl_api_ipsec_sad_entry_update_t_handler (vl_api_ipsec_sad_entry_update_t *mp)
   tunnel_t tun = { 0 };
   int rv;
 
-  id = ntohl (mp->sad_id);
+  id = mp->sad_id;
 
   if (mp->is_tun)
     {
@@ -648,11 +625,10 @@ vl_api_ipsec_sad_entry_update_t_handler (vl_api_ipsec_sad_entry_update_t *mp)
 	goto out;
     }
 
-  rv = ipsec_sa_update (id, htons (mp->udp_src_port), htons (mp->udp_dst_port),
-			&tun, mp->is_tun);
+  rv = ipsec_sa_update (id, mp->udp_src_port, mp->udp_dst_port, &tun, mp->is_tun);
 
 out:
-  REPLY_MACRO (VL_API_IPSEC_SAD_ENTRY_UPDATE_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_SAD_ENTRY_UPDATE_REPLY);
 }
 
 static void
@@ -663,12 +639,12 @@ vl_api_ipsec_sad_bind_t_handler (vl_api_ipsec_sad_bind_t *mp)
   u32 worker;
   int rv;
 
-  sa_id = ntohl (mp->sa_id);
-  worker = ntohl (mp->worker);
+  sa_id = mp->sa_id;
+  worker = mp->worker;
 
   rv = ipsec_sa_bind (sa_id, worker, true /* bind */);
 
-  REPLY_MACRO (VL_API_IPSEC_SAD_BIND_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_SAD_BIND_REPLY);
 }
 
 static void
@@ -678,11 +654,11 @@ vl_api_ipsec_sad_unbind_t_handler (vl_api_ipsec_sad_unbind_t *mp)
   u32 sa_id;
   int rv;
 
-  sa_id = ntohl (mp->sa_id);
+  sa_id = mp->sa_id;
 
   rv = ipsec_sa_bind (sa_id, ~0, false /* bind */);
 
-  REPLY_MACRO (VL_API_IPSEC_SAD_UNBIND_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_SAD_UNBIND_REPLY);
 }
 
 static void
@@ -694,16 +670,16 @@ send_ipsec_spds_details (ipsec_spd_t * spd, vl_api_registration_t * reg,
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_SPDS_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_SPDS_DETAILS;
   mp->context = context;
 
-  mp->spd_id = htonl (spd->id);
+  mp->spd_id = spd->id;
 #define _(s, n) n_policies += vec_len (spd->policies[IPSEC_SPD_POLICY_##s]);
   foreach_ipsec_spd_policy_type
 #undef _
-    mp->npolicies = htonl (n_policies);
+    mp->npolicies = n_policies;
 
-  vl_api_send_msg (reg, (u8 *) mp);
+  vl_api_send_msg_end (reg, mp);
 }
 
 static void
@@ -735,7 +711,7 @@ ipsec_spd_action_encode (ipsec_policy_action_t in)
       foreach_ipsec_policy_action
 #undef _
     }
-  return (clib_host_to_net_u32 (out));
+  return (out);
 }
 
 static void
@@ -746,11 +722,11 @@ send_ipsec_spd_details (ipsec_policy_t * p, vl_api_registration_t * reg,
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_SPD_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_SPD_DETAILS;
   mp->context = context;
 
-  mp->entry.spd_id = htonl (p->id);
-  mp->entry.priority = htonl (p->priority);
+  mp->entry.spd_id = p->id;
+  mp->entry.priority = p->priority;
   mp->entry.is_outbound = ((p->type == IPSEC_SPD_POLICY_IP6_OUTBOUND) ||
 			   (p->type == IPSEC_SPD_POLICY_IP4_OUTBOUND));
 
@@ -762,15 +738,15 @@ send_ipsec_spd_details (ipsec_policy_t * p, vl_api_registration_t * reg,
 		     &mp->entry.remote_address_start);
   ip_address_encode (&p->raddr.stop, IP46_TYPE_ANY,
 		     &mp->entry.remote_address_stop);
-  mp->entry.local_port_start = htons (p->lport.start);
-  mp->entry.local_port_stop = htons (p->lport.stop);
-  mp->entry.remote_port_start = htons (p->rport.start);
-  mp->entry.remote_port_stop = htons (p->rport.stop);
+  mp->entry.local_port_start = p->lport.start;
+  mp->entry.local_port_stop = p->lport.stop;
+  mp->entry.remote_port_start = p->rport.start;
+  mp->entry.remote_port_stop = p->rport.stop;
   mp->entry.protocol = p->protocol;
   mp->entry.policy = ipsec_spd_action_encode (p->policy);
-  mp->entry.sa_id = htonl (p->sa_id);
+  mp->entry.sa_id = p->sa_id;
 
-  vl_api_send_msg (reg, (u8 *) mp);
+  vl_api_send_msg_end (reg, mp);
 }
 
 static void
@@ -788,7 +764,7 @@ vl_api_ipsec_spd_dump_t_handler (vl_api_ipsec_spd_dump_t * mp)
   if (!reg)
     return;
 
-  p = hash_get (im->spd_index_by_spd_id, ntohl (mp->spd_id));
+  p = hash_get (im->spd_index_by_spd_id, mp->spd_id);
   if (!p)
     return;
 
@@ -800,8 +776,8 @@ vl_api_ipsec_spd_dump_t_handler (vl_api_ipsec_spd_dump_t * mp)
       {
         policy = pool_elt_at_index(im->policies, *ii);
 
-        if (mp->sa_id == ~(0) || ntohl (mp->sa_id) == policy->sa_id)
-          send_ipsec_spd_details (policy, reg, mp->context);
+	if (mp->sa_id == ~(0) || mp->sa_id == policy->sa_id)
+	  send_ipsec_spd_details (policy, reg, mp->context);
       }
   }
 }
@@ -814,14 +790,13 @@ send_ipsec_spd_interface_details (vl_api_registration_t * reg, u32 spd_index,
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id =
-    ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_SPD_INTERFACE_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_SPD_INTERFACE_DETAILS;
   mp->context = context;
 
-  mp->spd_index = htonl (spd_index);
-  mp->sw_if_index = htonl (sw_if_index);
+  mp->spd_index = spd_index;
+  mp->sw_if_index = sw_if_index;
 
-  vl_api_send_msg (reg, (u8 *) mp);
+  vl_api_send_msg_end (reg, mp);
 }
 
 static void
@@ -838,7 +813,7 @@ vl_api_ipsec_spd_interface_dump_t_handler (vl_api_ipsec_spd_interface_dump_t *
 
   if (mp->spd_index_valid)
     {
-      spd_index = ntohl (mp->spd_index);
+      spd_index = mp->spd_index;
       for (u32 k = 0; k < vec_len (im->spd_index_by_sw_if_index); k++)
 	{
 	  if (im->spd_index_by_sw_if_index[k] == spd_index)
@@ -868,12 +843,9 @@ vl_api_ipsec_itf_create_t_handler (vl_api_ipsec_itf_create_t * mp)
   rv = tunnel_mode_decode (mp->itf.mode, &mode);
 
   if (!rv)
-    rv = ipsec_itf_create (ntohl (mp->itf.user_instance), mode, &sw_if_index);
+    rv = ipsec_itf_create (mp->itf.user_instance, mode, &sw_if_index);
 
-  REPLY_MACRO2 (VL_API_IPSEC_ITF_CREATE_REPLY,
-  ({
-    rmp->sw_if_index = htonl (sw_if_index);
-  }));
+  REPLY_MACRO2_END (VL_API_IPSEC_ITF_CREATE_REPLY, ({ rmp->sw_if_index = sw_if_index; }));
 }
 
 static void
@@ -882,9 +854,9 @@ vl_api_ipsec_itf_delete_t_handler (vl_api_ipsec_itf_delete_t * mp)
   vl_api_ipsec_itf_delete_reply_t *rmp;
   int rv;
 
-  rv = ipsec_itf_delete (ntohl (mp->sw_if_index));
+  rv = ipsec_itf_delete (mp->sw_if_index);
 
-  REPLY_MACRO (VL_API_IPSEC_ITF_DELETE_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_ITF_DELETE_REPLY);
 }
 
 static walk_rc_t
@@ -898,13 +870,13 @@ send_ipsec_itf_details (ipsec_itf_t *itf, void *arg)
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_ITF_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_ITF_DETAILS;
   mp->context = ctx->context;
 
   mp->itf.mode = tunnel_mode_encode (itf->ii_mode);
-  mp->itf.user_instance = htonl (itf->ii_user_instance);
-  mp->itf.sw_if_index = htonl (itf->ii_sw_if_index);
-  vl_api_send_msg (ctx->reg, (u8 *) mp);
+  mp->itf.user_instance = itf->ii_user_instance;
+  mp->itf.sw_if_index = itf->ii_sw_if_index;
+  vl_api_send_msg_end (ctx->reg, mp);
 
   return (WALK_CONTINUE);
 }
@@ -921,7 +893,7 @@ vl_api_ipsec_itf_dump_t_handler (vl_api_ipsec_itf_dump_t * mp)
   ipsec_dump_walk_ctx_t ctx = {
     .reg = reg,
     .context = mp->context,
-    .sw_if_index = ntohl (mp->sw_if_index),
+    .sw_if_index = mp->sw_if_index,
   };
 
   ipsec_itf_walk (send_ipsec_itf_details, &ctx);
@@ -970,13 +942,13 @@ send_ipsec_sa_details (ipsec_sa_t * sa, void *arg)
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_DETAILS;
   mp->context = ctx->context;
 
-  mp->entry.sad_id = htonl (sa->id);
-  mp->entry.spi = htonl (sa->spi);
+  mp->entry.sad_id = sa->id;
+  mp->entry.spi = sa->spi;
   ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
-  mp->entry.tx_table_id = htonl (sa->tunnel.t_table_id);
+  mp->entry.tx_table_id = sa->tunnel.t_table_id;
 
   ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
   ipsec_key_encode (&sa->crypto_key, &mp->entry.crypto_key);
@@ -985,7 +957,7 @@ send_ipsec_sa_details (ipsec_sa_t * sa, void *arg)
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
-  mp->entry.salt = clib_host_to_net_u32 (sa->salt);
+  mp->entry.salt = sa->salt;
 
   if (ipsec_sa_is_set_IS_PROTECT (sa))
     {
@@ -995,7 +967,7 @@ send_ipsec_sa_details (ipsec_sa_t * sa, void *arg)
       };
       ipsec_tun_protect_walk (ipsec_sa_dump_match_sa, &ctx);
 
-      mp->sw_if_index = htonl (ctx.sw_if_index);
+      mp->sw_if_index = ctx.sw_if_index;
     }
   else
     mp->sw_if_index = ~0;
@@ -1007,20 +979,19 @@ send_ipsec_sa_details (ipsec_sa_t * sa, void *arg)
     }
   if (ipsec_sa_is_set_UDP_ENCAP (sa))
     {
-      mp->entry.udp_src_port = clib_host_to_net_u16 (sa->udp_src_port);
-      mp->entry.udp_dst_port = clib_host_to_net_u16 (sa->udp_dst_port);
+      mp->entry.udp_src_port = sa->udp_src_port;
+      mp->entry.udp_dst_port = sa->udp_dst_port;
     }
 
-  mp->seq_outbound = clib_host_to_net_u64 (ipsec_sa_get_outb_seq (sa));
-  mp->last_seq_inbound = clib_host_to_net_u64 (ipsec_sa_get_inb_seq (sa));
+  mp->seq_outbound = ipsec_sa_get_outb_seq (sa);
+  mp->last_seq_inbound = ipsec_sa_get_inb_seq (sa);
 
   if (ipsec_sa_is_set_USE_ANTI_REPLAY (sa) && irt)
-    mp->replay_window =
-      clib_host_to_net_u64 (ipsec_sa_anti_replay_get_64b_window (irt));
+    mp->replay_window = ipsec_sa_anti_replay_get_64b_window (irt);
 
-  mp->stat_index = clib_host_to_net_u32 (sa->stat_index);
+  mp->stat_index = sa->stat_index;
 
-  vl_api_send_msg (ctx->reg, (u8 *) mp);
+  vl_api_send_msg_end (ctx->reg, mp);
 
   return (WALK_CONTINUE);
 }
@@ -1052,13 +1023,13 @@ send_ipsec_sa_v2_details (ipsec_sa_t * sa, void *arg)
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_V2_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_V2_DETAILS;
   mp->context = ctx->context;
 
-  mp->entry.sad_id = htonl (sa->id);
-  mp->entry.spi = htonl (sa->spi);
+  mp->entry.sad_id = sa->id;
+  mp->entry.spi = sa->spi;
   ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
-  mp->entry.tx_table_id = htonl (sa->tunnel.t_table_id);
+  mp->entry.tx_table_id = sa->tunnel.t_table_id;
 
   ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
   ipsec_key_encode (&sa->crypto_key, &mp->entry.crypto_key);
@@ -1067,7 +1038,7 @@ send_ipsec_sa_v2_details (ipsec_sa_t * sa, void *arg)
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
-  mp->entry.salt = clib_host_to_net_u32 (sa->salt);
+  mp->entry.salt = sa->salt;
 
   if (ipsec_sa_is_set_IS_PROTECT (sa))
     {
@@ -1077,7 +1048,7 @@ send_ipsec_sa_v2_details (ipsec_sa_t * sa, void *arg)
       };
       ipsec_tun_protect_walk (ipsec_sa_dump_match_sa, &ctx);
 
-      mp->sw_if_index = htonl (ctx.sw_if_index);
+      mp->sw_if_index = ctx.sw_if_index;
     }
   else
     mp->sw_if_index = ~0;
@@ -1089,24 +1060,23 @@ send_ipsec_sa_v2_details (ipsec_sa_t * sa, void *arg)
     }
   if (ipsec_sa_is_set_UDP_ENCAP (sa))
     {
-      mp->entry.udp_src_port = clib_host_to_net_u16 (sa->udp_src_port);
-      mp->entry.udp_dst_port = clib_host_to_net_u16 (sa->udp_dst_port);
+      mp->entry.udp_src_port = sa->udp_src_port;
+      mp->entry.udp_dst_port = sa->udp_dst_port;
     }
 
   mp->entry.tunnel_flags =
     tunnel_encap_decap_flags_encode (sa->tunnel.t_encap_decap_flags);
   mp->entry.dscp = ip_dscp_encode (sa->tunnel.t_dscp);
 
-  mp->seq_outbound = clib_host_to_net_u64 (ipsec_sa_get_outb_seq (sa));
-  mp->last_seq_inbound = clib_host_to_net_u64 (ipsec_sa_get_inb_seq (sa));
+  mp->seq_outbound = ipsec_sa_get_outb_seq (sa);
+  mp->last_seq_inbound = ipsec_sa_get_inb_seq (sa);
 
   if (ipsec_sa_is_set_USE_ANTI_REPLAY (sa) && irt)
-    mp->replay_window =
-      clib_host_to_net_u64 (ipsec_sa_anti_replay_get_64b_window (irt));
+    mp->replay_window = ipsec_sa_anti_replay_get_64b_window (irt);
 
-  mp->stat_index = clib_host_to_net_u32 (sa->stat_index);
+  mp->stat_index = sa->stat_index;
 
-  vl_api_send_msg (ctx->reg, (u8 *) mp);
+  vl_api_send_msg_end (ctx->reg, mp);
 
   return (WALK_CONTINUE);
 }
@@ -1138,11 +1108,11 @@ send_ipsec_sa_v3_details (ipsec_sa_t *sa, void *arg)
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_V3_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_V3_DETAILS;
   mp->context = ctx->context;
 
-  mp->entry.sad_id = htonl (sa->id);
-  mp->entry.spi = htonl (sa->spi);
+  mp->entry.sad_id = sa->id;
+  mp->entry.spi = sa->spi;
   ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
 
   ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
@@ -1152,7 +1122,7 @@ send_ipsec_sa_v3_details (ipsec_sa_t *sa, void *arg)
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
-  mp->entry.salt = clib_host_to_net_u32 (sa->salt);
+  mp->entry.salt = sa->salt;
 
   if (ipsec_sa_is_set_IS_PROTECT (sa))
     {
@@ -1162,7 +1132,7 @@ send_ipsec_sa_v3_details (ipsec_sa_t *sa, void *arg)
       };
       ipsec_tun_protect_walk (ipsec_sa_dump_match_sa, &ctx);
 
-      mp->sw_if_index = htonl (ctx.sw_if_index);
+      mp->sw_if_index = ctx.sw_if_index;
     }
   else
     mp->sw_if_index = ~0;
@@ -1172,20 +1142,19 @@ send_ipsec_sa_v3_details (ipsec_sa_t *sa, void *arg)
 
   if (ipsec_sa_is_set_UDP_ENCAP (sa))
     {
-      mp->entry.udp_src_port = clib_host_to_net_u16 (sa->udp_src_port);
-      mp->entry.udp_dst_port = clib_host_to_net_u16 (sa->udp_dst_port);
+      mp->entry.udp_src_port = sa->udp_src_port;
+      mp->entry.udp_dst_port = sa->udp_dst_port;
     }
 
-  mp->seq_outbound = clib_host_to_net_u64 (ipsec_sa_get_outb_seq (sa));
-  mp->last_seq_inbound = clib_host_to_net_u64 (ipsec_sa_get_inb_seq (sa));
+  mp->seq_outbound = ipsec_sa_get_outb_seq (sa);
+  mp->last_seq_inbound = ipsec_sa_get_inb_seq (sa);
 
   if (ipsec_sa_is_set_USE_ANTI_REPLAY (sa) && irt)
-    mp->replay_window =
-      clib_host_to_net_u64 (ipsec_sa_anti_replay_get_64b_window (irt));
+    mp->replay_window = ipsec_sa_anti_replay_get_64b_window (irt);
 
-  mp->stat_index = clib_host_to_net_u32 (sa->stat_index);
+  mp->stat_index = sa->stat_index;
 
-  vl_api_send_msg (ctx->reg, (u8 *) mp);
+  vl_api_send_msg_end (ctx->reg, mp);
 
   return (WALK_CONTINUE);
 }
@@ -1219,11 +1188,11 @@ send_ipsec_sa_v4_details (ipsec_sa_t *sa, void *arg)
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_V4_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_V4_DETAILS;
   mp->context = ctx->context;
 
-  mp->entry.sad_id = htonl (sa->id);
-  mp->entry.spi = htonl (sa->spi);
+  mp->entry.sad_id = sa->id;
+  mp->entry.spi = sa->spi;
   ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
 
   ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
@@ -1233,7 +1202,7 @@ send_ipsec_sa_v4_details (ipsec_sa_t *sa, void *arg)
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
-  mp->entry.salt = clib_host_to_net_u32 (sa->salt);
+  mp->entry.salt = sa->salt;
 
   if (ipsec_sa_is_set_IS_PROTECT (sa))
     {
@@ -1243,7 +1212,7 @@ send_ipsec_sa_v4_details (ipsec_sa_t *sa, void *arg)
       };
       ipsec_tun_protect_walk (ipsec_sa_dump_match_sa, &ctx);
 
-      mp->sw_if_index = htonl (ctx.sw_if_index);
+      mp->sw_if_index = ctx.sw_if_index;
     }
   else
     mp->sw_if_index = ~0;
@@ -1253,26 +1222,25 @@ send_ipsec_sa_v4_details (ipsec_sa_t *sa, void *arg)
 
   if (ipsec_sa_is_set_UDP_ENCAP (sa))
     {
-      mp->entry.udp_src_port = clib_host_to_net_u16 (sa->udp_src_port);
-      mp->entry.udp_dst_port = clib_host_to_net_u16 (sa->udp_dst_port);
+      mp->entry.udp_src_port = sa->udp_src_port;
+      mp->entry.udp_dst_port = sa->udp_dst_port;
     }
 
-  mp->seq_outbound = clib_host_to_net_u64 (ipsec_sa_get_outb_seq (sa));
-  mp->last_seq_inbound = clib_host_to_net_u64 (ipsec_sa_get_inb_seq (sa));
+  mp->seq_outbound = ipsec_sa_get_outb_seq (sa);
+  mp->last_seq_inbound = ipsec_sa_get_inb_seq (sa);
 
   if (ipsec_sa_is_set_USE_ANTI_REPLAY (sa) && irt)
-    mp->replay_window =
-      clib_host_to_net_u64 (ipsec_sa_anti_replay_get_64b_window (irt));
+    mp->replay_window = ipsec_sa_anti_replay_get_64b_window (irt);
 
   if (ort)
     thread_index = ort->thread_index;
   else if (irt)
     thread_index = irt->thread_index;
 
-  mp->thread_index = clib_host_to_net_u32 (thread_index);
-  mp->stat_index = clib_host_to_net_u32 (sa->stat_index);
+  mp->thread_index = thread_index;
+  mp->stat_index = sa->stat_index;
 
-  vl_api_send_msg (ctx->reg, (u8 *) mp);
+  vl_api_send_msg_end (ctx->reg, mp);
 
   return (WALK_CONTINUE);
 }
@@ -1306,11 +1274,11 @@ send_ipsec_sa_v5_details (ipsec_sa_t *sa, void *arg)
 
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
-  mp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_V5_DETAILS);
+  mp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_IPSEC_SA_V5_DETAILS;
   mp->context = ctx->context;
 
-  mp->entry.sad_id = htonl (sa->id);
-  mp->entry.spi = htonl (sa->spi);
+  mp->entry.sad_id = sa->id;
+  mp->entry.spi = sa->spi;
   ipsec_proto_encode (sa->protocol, &mp->entry.protocol);
 
   ipsec_crypto_algo_encode (sa->crypto_alg, &mp->entry.crypto_algorithm);
@@ -1320,7 +1288,7 @@ send_ipsec_sa_v5_details (ipsec_sa_t *sa, void *arg)
   ipsec_key_encode (&sa->integ_key, &mp->entry.integrity_key);
 
   mp->entry.flags = ipsec_sad_flags_encode (sa);
-  mp->entry.salt = clib_host_to_net_u32 (sa->salt);
+  mp->entry.salt = sa->salt;
 
   if (ipsec_sa_is_set_IS_PROTECT (sa))
     {
@@ -1330,7 +1298,7 @@ send_ipsec_sa_v5_details (ipsec_sa_t *sa, void *arg)
       };
       ipsec_tun_protect_walk (ipsec_sa_dump_match_sa, &ctx);
 
-      mp->sw_if_index = htonl (ctx.sw_if_index);
+      mp->sw_if_index = ctx.sw_if_index;
     }
   else
     mp->sw_if_index = ~0;
@@ -1340,19 +1308,17 @@ send_ipsec_sa_v5_details (ipsec_sa_t *sa, void *arg)
 
   if (ipsec_sa_is_set_UDP_ENCAP (sa))
     {
-      mp->entry.udp_src_port = clib_host_to_net_u16 (sa->udp_src_port);
-      mp->entry.udp_dst_port = clib_host_to_net_u16 (sa->udp_dst_port);
+      mp->entry.udp_src_port = sa->udp_src_port;
+      mp->entry.udp_dst_port = sa->udp_dst_port;
     }
 
-  mp->seq_outbound = clib_host_to_net_u64 (ipsec_sa_get_outb_seq (sa));
-  mp->last_seq_inbound = clib_host_to_net_u64 (ipsec_sa_get_inb_seq (sa));
+  mp->seq_outbound = ipsec_sa_get_outb_seq (sa);
+  mp->last_seq_inbound = ipsec_sa_get_inb_seq (sa);
 
   if (ipsec_sa_is_set_USE_ANTI_REPLAY (sa) && irt)
     {
-      mp->replay_window =
-	clib_host_to_net_u64 (ipsec_sa_anti_replay_get_64b_window (irt));
-      mp->entry.anti_replay_window_size =
-	clib_host_to_net_u32 (irt->anti_replay_window_size);
+      mp->replay_window = ipsec_sa_anti_replay_get_64b_window (irt);
+      mp->entry.anti_replay_window_size = irt->anti_replay_window_size;
     }
 
   if (ort)
@@ -1360,10 +1326,10 @@ send_ipsec_sa_v5_details (ipsec_sa_t *sa, void *arg)
   else if (irt)
     thread_index = irt->thread_index;
 
-  mp->thread_index = clib_host_to_net_u32 (thread_index);
-  mp->stat_index = clib_host_to_net_u32 (sa->stat_index);
+  mp->thread_index = thread_index;
+  mp->stat_index = sa->stat_index;
 
-  vl_api_send_msg (ctx->reg, (u8 *) mp);
+  vl_api_send_msg_end (ctx->reg, mp);
 
   return (WALK_CONTINUE);
 }
@@ -1396,7 +1362,7 @@ vl_api_ipsec_select_backend_t_handler (vl_api_ipsec_select_backend_t *mp __clib_
 {
   vl_api_ipsec_select_backend_reply_t *rmp;
   int rv = VNET_API_ERROR_UNIMPLEMENTED;
-  REPLY_MACRO (VL_API_IPSEC_SELECT_BACKEND_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_SELECT_BACKEND_REPLY);
 }
 
 static void
@@ -1407,7 +1373,7 @@ vl_api_ipsec_set_async_mode_t_handler (vl_api_ipsec_set_async_mode_t * mp)
 
   ipsec_set_async_mode (mp->async_enable);
 
-  REPLY_MACRO (VL_API_IPSEC_SET_ASYNC_MODE_REPLY);
+  REPLY_MACRO_END (VL_API_IPSEC_SET_ASYNC_MODE_REPLY);
 }
 
 #include <vnet/ipsec/ipsec.api.c>

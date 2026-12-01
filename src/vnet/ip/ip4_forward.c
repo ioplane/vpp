@@ -10,7 +10,6 @@
 #include <vnet/ip/ip_frag.h>
 #include <vnet/ethernet/ethernet.h>	/* for ethernet_header_t */
 #include <vnet/ethernet/arp_packet.h>	/* for ethernet_arp_header_t */
-#include <vnet/srp/srp.h>	/* for srp_hw_interface_class */
 #include <vnet/api_errno.h>	/* for API error numbers */
 #include <vnet/fib/fib_table.h>	/* for FIB table and entry creation */
 #include <vnet/fib/fib_entry.h>	/* for FIB table and entry creation */
@@ -737,10 +736,8 @@ ip4_add_del_interface_address_internal (vlib_main_t * vm,
 		{
 		  /* The prefix is moving from one interface to another.
 		   * delete the stale and add the new */
-		  ip4_add_del_interface_address_internal (vm,
-							  ia->sw_if_index,
-							  address,
-							  address_length, 1);
+		  vnet_error_report (ip4_add_del_interface_address_internal (
+		    vm, ia->sw_if_index, address, address_length, 1));
 		  ia = NULL;
 		  error = ip_interface_address_add (lm, sw_if_index,
 						    addr_fib, address_length,
@@ -1041,7 +1038,8 @@ ip4_sw_interface_add_del (vnet_main_t * vnm, u32 sw_if_index, u32 is_add)
       foreach_ip_interface_address (lm4, ia, sw_if_index, 0,
       ({
         address = ip_interface_address_get_address (lm4, ia);
-        ip4_add_del_interface_address(vm, sw_if_index, address, ia->address_length, 1);
+	vnet_error_report (
+	  ip4_add_del_interface_address (vm, sw_if_index, address, ia->address_length, 1));
       }));
       ip4_mfib_interface_enable_disable (sw_if_index, 0);
 

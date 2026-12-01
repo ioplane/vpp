@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <signal.h>
 
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <svm/fifo_segment.h>
 
 #include <hs_apps/sapi/vpp_echo_common.h>
@@ -242,8 +242,7 @@ echo_session_detach_fifos (echo_session_t *s)
 
   clib_spinlock_lock (&em->segment_handles_lock);
 
-  fs = fifo_segment_get_segment_if_valid (&em->segment_main,
-					  s->rx_fifo->segment_index);
+  fs = fifo_segment_get_segment_if_valid (&em->segment_main, s->rx_fifo->app_segment_index);
 
   if (!fs)
     goto done;
@@ -998,7 +997,6 @@ print_usage_and_exit (void)
     "  local-scope         local-scope option\n"
     "  global-scope        global-scope option\n"
     "  secret SECRET       set namespace secret\n"
-    "  chroot prefix PATH  Use PATH as memory root path\n"
     "  sclose=[Y|N|W]      When stream is done, send[Y]|nop[N]|wait[W] for "
     "close\n"
     "  nuris N             Cycle through N consecutive (src&dst) ips when "
@@ -1074,7 +1072,6 @@ echo_process_opts (int argc, char **argv)
 {
   echo_main_t *em = &echo_main;
   unformat_input_t _argv, *a = &_argv;
-  u8 *chroot_prefix;
   u8 *uri = 0;
   u8 default_f_active;
   uword tmp;
@@ -1084,8 +1081,6 @@ echo_process_opts (int argc, char **argv)
     {
       if (echo_process_each_proto_opts (a))
 	;
-      else if (unformat (a, "chroot prefix %s", &chroot_prefix))
-	vl_set_memory_root_path ((char *) chroot_prefix);
       else if (unformat (a, "uri %s", &uri))
 	em->uri = format (0, "%s%c", uri, 0);
       else if (unformat (a, "lcl %U", unformat_ip46_address, &em->lcl_ip))
@@ -1397,7 +1392,7 @@ main (int argc, char **argv)
     em->data_thread_args[i] = SESSION_INVALID_INDEX;
   clib_time_init (&em->clib_time);
   init_error_string_table ();
-  fifo_segment_main_init (sm, HIGH_SEGMENT_BASEVA, 20);
+  fifo_segment_main_init (sm, HIGH_SEGMENT_BASEVA);
   vec_validate (em->connect_test_data, em->tx_buf_size);
   for (i = 0; i < em->tx_buf_size; i++)
     em->connect_test_data[i] = i & 0xff;

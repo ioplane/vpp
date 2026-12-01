@@ -43,8 +43,7 @@ typedef enum
 typedef enum
 {
   OCT_PORT_ARG_EN_ETH_PAUSE_FRAME = 1,
-  OCT_PORT_ARG_RSS_FLOW_KEY = 2,
-  OCT_PORT_ARG_SWITCH_HEADER_TYPE = 3,
+  OCT_PORT_ARG_SWITCH_HEADER_TYPE = 2,
   OCT_PORT_ARG_END
 } oct_port_args_t;
 
@@ -112,12 +111,23 @@ typedef struct
 
 typedef struct
 {
+  vnet_dev_port_t *port;
+  oct_msix_handler_fn_t fn;
+  void *data;
+  u16 queue_id;
+} oct_cq_irq_t;
+
+typedef struct
+{
   u8 lf_allocated : 1;
   u8 tm_initialized : 1;
   u8 npc_initialized : 1;
   u8 q_intr_enabled : 1;
+  u8 cq_irqs_registered : 1;
+  oct_cq_irq_t *cq_irq;
   struct roc_npc npc;
   oct_flow_entry_t *flow_entries;
+  struct roc_npc_flow **rss_flows;
   u32 rss_flowkey;
   u64 switch_header_type;
 } oct_port_t;
@@ -146,10 +156,10 @@ typedef struct
 extern oct_main_t oct_main;
 
 /* format.c */
-format_function_t format_oct_port_status;
+styled_format_fn_t styled_format_oct_port_status;
 format_function_t format_oct_rx_trace;
 format_function_t format_oct_tx_trace;
-format_function_t format_oct_port_flow;
+styled_format_fn_t styled_format_oct_port_flow;
 
 /* port.c */
 vnet_dev_rv_t oct_port_init (vlib_main_t *, vnet_dev_port_t *);
@@ -171,8 +181,8 @@ vnet_dev_rv_t oct_txq_init (vlib_main_t *, vnet_dev_tx_queue_t *);
 void oct_rxq_deinit (vlib_main_t *, vnet_dev_rx_queue_t *);
 int oct_drain_queue (vlib_main_t *vm, vnet_dev_rx_queue_t *rxq);
 void oct_txq_deinit (vlib_main_t *, vnet_dev_tx_queue_t *);
-format_function_t format_oct_rxq_info;
-format_function_t format_oct_txq_info;
+styled_format_fn_t styled_format_oct_rxq_info;
+styled_format_fn_t styled_format_oct_txq_info;
 
 /* flow.c */
 vnet_dev_rv_t oct_flow_ops_fn (vlib_main_t *, vnet_dev_port_t *, vnet_dev_port_cfg_type_t, u32);
@@ -224,6 +234,7 @@ typedef struct
 {
   u32 sw_if_index;
   u32 next_index;
+  u16 queue_id;
   oct_nix_rx_cqe_desc_t desc;
 } oct_rx_trace_t;
 

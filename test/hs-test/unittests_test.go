@@ -6,18 +6,29 @@ import (
 
 func init() {
 	RegisterNoTopoTests(HttpUnitTest, TcpUnitTest, UdpUnitTest, SvmUnitTest, SessionUnitTest, QuicUnitTest,
-		QuicQuiclyUnitTest)
+		QuicQuiclyUnitTest, SessionSegmentHandlesTest, SessionSegmentAddsMqFullTest,
+		SessionFlushDetachTest, SessionForceDetachReuseTest)
+	RegisterNoTopoMWTests(HttpListenerMetadataMWTest, SessionListenerWorkerUpdateMWTest,
+		SessionSegmentAddOrderMWTest, SessionMqCongestedMWTest, SessionDetachedSmsMWTest,
+		SessionCtAllocRetryMWTest)
 }
 
 func runUnitTest(s *NoTopoSuite, vppCmd string) {
 	vpp := s.Containers.Vpp.VppInstance
 	o := vpp.Vppctl(vppCmd)
 	Log(o)
+	AssertNotContains(o, "FAIL:")
 	AssertContains(o, "SUCCESS")
 }
 
 func HttpUnitTest(s *NoTopoSuite) {
 	runUnitTest(s, "test http all")
+}
+
+func HttpListenerMetadataMWTest(s *NoTopoSuite) {
+	s.CpusPerVppContainer = 3
+	s.SetupTest()
+	runUnitTest(s, "test http listener-metadata")
 }
 
 func QuicUnitTest(s *NoTopoSuite) {
@@ -40,6 +51,52 @@ func UdpUnitTest(s *NoTopoSuite) {
 func SvmUnitTest(s *NoTopoSuite) {
 	s.SkipIfNotCoverage()
 	runUnitTest(s, "test svm fifo all")
+}
+
+func SessionListenerWorkerUpdateMWTest(s *NoTopoSuite) {
+	s.CpusPerVppContainer = 3
+	s.SetupTest()
+	runUnitTest(s, "test session listener-worker-update")
+}
+
+func SessionSegmentAddOrderMWTest(s *NoTopoSuite) {
+	s.CpusPerVppContainer = 3
+	s.SetupTest()
+	runUnitTest(s, "test session segment-add-order")
+}
+
+func SessionSegmentHandlesTest(s *NoTopoSuite) {
+	runUnitTest(s, "test session segment-handles")
+}
+
+func SessionSegmentAddsMqFullTest(s *NoTopoSuite) {
+	runUnitTest(s, "test session segment-adds-mq-full")
+}
+
+func SessionMqCongestedMWTest(s *NoTopoSuite) {
+	s.CpusPerVppContainer = 3
+	s.SetupTest()
+	runUnitTest(s, "test session mq-congested")
+}
+
+func SessionDetachedSmsMWTest(s *NoTopoSuite) {
+	s.CpusPerVppContainer = 3
+	s.SetupTest()
+	runUnitTest(s, "test session detached-sms")
+}
+
+func SessionFlushDetachTest(s *NoTopoSuite) {
+	runUnitTest(s, "test session flush-detach")
+}
+
+func SessionForceDetachReuseTest(s *NoTopoSuite) {
+	runUnitTest(s, "test session force-detach-reuse")
+}
+
+func SessionCtAllocRetryMWTest(s *NoTopoSuite) {
+	s.CpusPerVppContainer = 3
+	s.SetupTest()
+	runUnitTest(s, "test session ct-alloc-retry")
 }
 
 func SessionUnitTest(s *NoTopoSuite) {

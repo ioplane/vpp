@@ -181,6 +181,7 @@ typedef enum quic_ctx_flags_
   QUIC_F_APP_CLOSED_TX = (1 << 6),
   QUIC_F_STREAM_TX_CLOSED = (1 << 7),
   QUIC_F_APP_CLOSED_RX = (1 << 8),
+  QUIC_F_STREAM_DELETING = (1 << 9),
 } quic_ctx_flags_t;
 
 typedef enum quic_cc_type
@@ -329,6 +330,8 @@ typedef struct quic_main_
   u8 default_quic_cc;
   u8 enable_tx_pacing; /**< enable tx pacing for connections */
   u8 respect_app_limited; /**< if CC should take app-limited into consideration */
+  u32 initial_cwnd_packets;   /**< zero uses the engine default */
+  u32 jumpstart_cwnd_packets; /**< zero disables Jumpstart */
 
   u64 first_seg_size;
   u64 add_seg_size;
@@ -362,6 +365,7 @@ static_always_inline u32
 quic_ctx_alloc (quic_main_t *qm, clib_thread_index_t thread_index)
 {
   quic_ctx_t *ctx;
+  u32 ctx_index;
 
   pool_get_aligned_safe (qm->wrk_ctx[thread_index].ctx_pool, ctx,
 			 CLIB_CACHE_LINE_BYTES);
@@ -369,9 +373,9 @@ quic_ctx_alloc (quic_main_t *qm, clib_thread_index_t thread_index)
   clib_memset (ctx, 0, sizeof (quic_ctx_t));
   ctx->c_thread_index = thread_index;
   quic_ctx_timers_init (ctx);
-  QUIC_DBG (3, "Allocated quic_ctx %u on thread %u",
-	    ctx - qm->wrk_ctx[thread_index].ctx_pool, thread_index);
-  return ctx - qm->wrk_ctx[thread_index].ctx_pool;
+  ctx_index = ctx - qm->wrk_ctx[thread_index].ctx_pool;
+  QUIC_DBG (3, "Allocated quic_ctx %u on thread %u", ctx_index, thread_index);
+  return ctx_index;
 }
 
 static_always_inline quic_ctx_t *
@@ -472,7 +476,7 @@ typedef struct quic_engine_vft_
   int (*udp_session_rx_packets) (session_t *udp_session);
   void (*ack_rx_data) (session_t *stream_session);
   u64 (*stream_tx) (quic_ctx_t *ctx, session_t *stream_session);
-  void (*send_packets) (quic_ctx_t *ctx);
+  void (*send_packets) (quic_ctx_t *ctx, u8 from_conn_tx);
   u8 *(*format_connection_stats) (u8 *s, va_list *args);
   u8 *(*format_stream_stats) (u8 *s, va_list *args);
   quic_stream_id_t (*stream_get_stream_id) (quic_ctx_t *ctx);
@@ -483,6 +487,7 @@ typedef struct quic_engine_vft_
   int (*ctx_attribute) (quic_ctx_t *ctx, u8 is_get, transport_endpt_attr_t *attr);
   void (*conn_tx_timer_expired) (u32 conn_index, clib_thread_index_t thread_index);
   void (*engine_show_stats) (vlib_main_t *vm);
+  void (*set_initial_cwnd_packets) (u32 packets);
 } quic_engine_vft_t;
 
 __clib_export extern quic_engine_vft_t *quic_engine_vfts;
@@ -519,7 +524,7 @@ format_quic_crypto_context (u8 *s, va_list *args)
 typedef void (*quic_register_engine_fn_t) (const quic_engine_vft_t *vft,
 					   quic_engine_type_t engine_type);
 typedef void (*quic_conn_tx_timer_update_fn_t) (quic_worker_ctx_t *wc, quic_ctx_t *ctx,
-						int64_t next_timeout);
+						int64_t next_timeout, u8 from_conn_tx);
 typedef void (*quic_conn_tx_timer_stop_fn_t) (quic_worker_ctx_t *wc, quic_ctx_t *ctx);
 typedef void (*quic_conn_accept_timer_stop_fn_t) (quic_worker_ctx_t *wc, quic_ctx_t *ctx);
 

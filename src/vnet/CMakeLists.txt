@@ -1,4 +1,4 @@
-# Copyright (c) 2018-2020 Cisco and/or its affiliates.
+# Copyright (c) 2018-2026 Cisco and/or its affiliates.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at:
@@ -31,6 +31,7 @@ list(APPEND VNET_SOURCES
   dev/cli.c
   dev/config.c
   dev/counters.c
+  dev/crypto.c
   dev/dev.c
   dev/dev_api.c
   dev/error.c
@@ -39,7 +40,9 @@ list(APPEND VNET_SOURCES
   dev/port.c
   dev/process.c
   dev/queue.c
+  dev/rss.c
   dev/runtime.c
+  dev/slab.c
   error.c
   flow/flow.c
   flow/flow_cli.c
@@ -47,6 +50,8 @@ list(APPEND VNET_SOURCES
   handoff.c
   interface.c
   interface_api.c
+  interface/cli_types.c
+  ip/cli_types.c
   interface_cli.c
   interface_format.c
   interface_output.c
@@ -76,6 +81,7 @@ list(APPEND VNET_HEADERS
   dev/api.h
   dev/bus/pci.h
   dev/counters.h
+  dev/dev_crypto_funcs.h
   dev/dev_funcs.h
   dev/dev.h
   dev/errors.h
@@ -89,6 +95,8 @@ list(APPEND VNET_HEADERS
   interface/tx_queue_funcs.h
   interface.h
   interface_funcs.h
+  interface/cli_types.h
+  ip/cli_types.h
   interface_output.h
   ip/ip4_to_ip6.h
   ip/ip6_to_ip4.h
@@ -99,11 +107,9 @@ list(APPEND VNET_HEADERS
   vnet.h
   util/radix.h
   util/refcount.h
-  format_fns.h
-  ip/ip_format_fns.h
   ip/ip_sas.h
   ip/vtep.h
-  ethernet/ethernet_format_fns.h
+  ethernet/cli_types.h
   ethernet/ethernet_types_api.h
 )
 
@@ -125,6 +131,7 @@ list(APPEND VNET_API_FILES
 ##############################################################################
 list(APPEND VNET_SOURCES
   ethernet/arp_packet.c
+  ethernet/cli_types.c
   ethernet/ethernet_types_api.c
   ethernet/format.c
   ethernet/init.c
@@ -227,21 +234,6 @@ list(APPEND VNET_HEADERS
 )
 
 list(APPEND VNET_API_FILES l2/l2.api)
-
-##############################################################################
-# Layer 2 protocol: SRP
-##############################################################################
-list(APPEND VNET_SOURCES
-  srp/format.c
-  srp/interface.c
-  srp/node.c
-  srp/pg.c
-)
-
-list(APPEND VNET_HEADERS
-  srp/packet.h
-  srp/srp.h
-)
 
 ##############################################################################
 # Layer 2 protocol: HDLC
@@ -1421,6 +1413,9 @@ list (APPEND VNET_MULTIARCH_SOURCES
 # VNET Library
 ##############################################################################
 
+# the generated API headers
+include_directories(${CMAKE_CURRENT_BINARY_DIR})
+
 set(_vnet_library_visibility)
 if(VPP_LIBVNET_HIDDEN_VISIBILITY)
   set(_vnet_library_visibility HIDDEN)
@@ -1433,36 +1428,9 @@ add_vpp_library(vnet
   COMPILE_DEFINITIONS BIHASH_TEMPLATE_API=__clib_export
   INSTALL_HEADERS ${VNET_HEADERS}
   API_FILES ${VNET_API_FILES}
-  LINK_LIBRARIES vppinfra svm vlibapi vlibmemory vlib
+  LINK_LIBRARIES vppinfra svm vlibapi vlib
   DEPENDS vpp_version_h api_headers
 )
 unset(_vnet_library_visibility)
-
-##############################################################################
-# vpp api test client library
-##############################################################################
-
-add_vpp_library (vatclient
-  SOURCES ip/ip_types_api.c
-  DEPENDS api_headers
-)
-
-add_vat_test_library(vnet
-  interface_test.c
-  ip/ip_test.c
-  arp/arp_test.c
-  ip6-nd/ip6_nd_test.c
-  session/session_test.c
-  l2/l2_test.c
-  ipsec/ipsec_test.c
-  tm/tm_test.c
-)
-
-##############################################################################
-# VAT2 plugins
-##############################################################################
-add_vpp_test_library(vnet
-  ${VNET_API_FILES}
-)
 
 ##############################################################################

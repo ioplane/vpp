@@ -25,6 +25,10 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/quic-go/qlog"
+	"github.com/quic-go/quic-go/qlogwriter"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 func init() {
@@ -36,8 +40,11 @@ func init() {
 		VppConnectProxyHttp3StopSendingAfterFinMWTest)
 	RegisterVppUdpProxyTests(VppProxyUdpTest, VppConnectUdpProxyTest, VppConnectUdpInvalidCapsuleTest,
 		VppConnectUdpUnknownCapsuleTest, VppConnectUdpClientCloseTest, VppConnectUdpInvalidTargetTest, VppConnectUdpServerCloseTest,
-		VppConnectUdpStressTest)
+		VppConnectUdpStressTest, VppConnectUdpHttp2LegacyHttpsTest)
 	RegisterVppUdpProxyMWTests(VppProxyUdpMigrationMWTest, VppConnectUdpStressMWTest)
+	var finWait2Config Stanza
+	finWait2Config.NewStanza("tcp").Append("finwait2-time 5").Close()
+	SetVppUdpProxyTestStartupConfig(finWait2Config, VppConnectUdpServerCloseTest)
 	RegisterEnvoyProxyTests(EnvoyHttpGetTcpTest, EnvoyHttpPutTcpTest)
 	RegisterNginxProxyTests(NginxMirroringTest, MirrorMultiThreadTest)
 	RegisterMasqueTests(VppConnectProxyClientDownloadUdpTest, VppConnectProxyClientUploadUdpTest, VppConnectProxyMemLeakTest,
@@ -451,6 +458,127 @@ func VppConnectUdpProxyTest(s *VppUdpProxySuite) {
 	AssertEqual(data, payload)
 }
 
+func VppConnectUdpHttp2LegacyHttpsTest(s *VppUdpProxySuite) {
+	backend, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(s.ServerAddr()), Port: s.Ports.Server})
+	AssertNil(err)
+	defer backend.Close()
+
+	proxy := net.JoinHostPort(s.VppProxyAddr(), strconv.Itoa(s.Ports.Proxy))
+	disabledProxy := net.JoinHostPort(s.VppProxyAddr(), s.GeneratePort())
+	vpp := s.Containers.VppProxy.VppInstance
+	Log(vpp.Vppctl("test proxy server enable-masque-draft-03 fifo-size 512k server-uri https://%s", proxy))
+	Log(vpp.Vppctl("test proxy server fifo-size 512k server-uri https://%s", disabledProxy))
+
+	connect := func(addr string) *http2RxPeer {
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: defaultHttpTimeout}, "tcp", addr,
+			&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+		AssertNil(err)
+		DeferCleanup(conn.Close)
+		AssertEqual("h2", conn.ConnectionState().NegotiatedProtocol)
+		return http2RxHandshake(conn)
+	}
+	readFrame := func(peer *http2RxPeer) http2.Frame {
+		for {
+			f, err := peer.framer.ReadFrame()
+			AssertNil(err)
+			handled, err := peer.control(f)
+			AssertNil(err)
+			if !handled {
+				return f
+			}
+		}
+	}
+
+	// A 66-byte DNS A query with the transaction ID and prefix from the report.
+	query := []byte{0x49, 0x76, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	query = append(query, "\x24abcdefghijklmnopqrstuvwxyz0123456789\x07example\x03com\x00\x00\x01\x00\x01"...)
+	draftQuery := bytes.Clone(query)
+	draftQuery[0] = 0
+	reply := bytes.Clone(query)
+	reply[0], reply[2], reply[3] = 0, 0x81, 0x80
+
+	rfcPrefix := []byte{0x00, 0x40, 0x43, 0x00}
+	draftPrefix := []byte{0x00, 0x40, 0x42}
+	legacyHeaders := func(scheme string) []hpack.HeaderField {
+		return []hpack.HeaderField{
+			{Name: ":method", Value: "CONNECT-UDP"},
+			{Name: ":scheme", Value: scheme},
+			{Name: ":authority", Value: backend.LocalAddr().String()},
+			{Name: ":path", Value: "/"},
+		}
+	}
+	extendedHeaders := []hpack.HeaderField{
+		{Name: ":method", Value: "CONNECT"},
+		{Name: ":scheme", Value: "https"},
+		{Name: ":authority", Value: proxy},
+		{Name: ":path", Value: fmt.Sprintf("/.well-known/masque/udp/%s/%d/", s.ServerAddr(), s.Ports.Server)},
+		{Name: ":protocol", Value: "connect-udp"},
+		{Name: "capsule-protocol", Value: "?1"},
+	}
+	tests := []struct {
+		name    string
+		headers []hpack.HeaderField
+		prefix  []byte
+		query   []byte
+	}{
+		{"legacy HTTPS", legacyHeaders("https"), rfcPrefix, query},
+		{"draft-03", legacyHeaders("masque"), draftPrefix, draftQuery},
+		{"extended CONNECT", extendedHeaders, rfcPrefix, query},
+	}
+
+	peer := connect(proxy)
+	for i, tc := range tests {
+		By("establishing " + tc.name)
+		id := uint32(2*i + 1)
+		AssertNil(peer.conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+		AssertNil(peer.headers(id, tc.headers, false, false))
+		frame := readFrame(peer)
+		Expect(frame).To(BeAssignableToTypeOf(&http2.MetaHeadersFrame{}))
+		headers := frame.(*http2.MetaHeadersFrame)
+		AssertEqual(id, headers.StreamID)
+		AssertEqual("200", headers.PseudoValue("status"))
+		AssertEqual(false, headers.StreamEnded())
+		Expect(headers.RegularFields()).To(ContainElement(hpack.HeaderField{Name: "capsule-protocol", Value: "?1"}))
+	}
+	for i, tc := range tests {
+		By("exchanging UDP bytes over " + tc.name)
+		id := uint32(2*i + 1)
+		AssertNil(peer.conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+		AssertNil(peer.data(id, append(bytes.Clone(tc.prefix), tc.query...), false, 0))
+		AssertNil(backend.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+		var buf [512]byte
+		n, from, err := backend.ReadFromUDP(buf[:])
+		AssertNil(err)
+		AssertEqual(tc.query, buf[:n])
+		n, err = backend.WriteToUDP(reply, from)
+		AssertNil(err)
+		AssertEqual(len(reply), n)
+
+		want := append(bytes.Clone(tc.prefix), reply...)
+		var got []byte
+		AssertNil(peer.conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+		for len(got) < len(want) {
+			frame := readFrame(peer)
+			Expect(frame).To(BeAssignableToTypeOf(&http2.DataFrame{}))
+			data := frame.(*http2.DataFrame)
+			AssertEqual(id, data.StreamID)
+			AssertEqual(false, data.StreamEnded())
+			got = append(got, data.Data()...)
+			AssertEqual(want[:min(len(got), len(want))], got)
+		}
+	}
+
+	By("rejecting the legacy method when the listener flag is disabled")
+	peer = connect(disabledProxy)
+	AssertNil(peer.headers(1, legacyHeaders("https"), false, false))
+	frame := readFrame(peer)
+	Expect(frame).To(BeAssignableToTypeOf(&http2.MetaHeadersFrame{}))
+	headers := frame.(*http2.MetaHeadersFrame)
+	AssertEqual(uint32(1), headers.StreamID)
+	AssertEqual("501", headers.PseudoValue("status"))
+	AssertEqual(true, headers.StreamEnded())
+}
+
 func VppConnectUdpServerCloseTest(s *VppUdpProxySuite) {
 	remoteServerConn := StartUdpEchoServer(s.ServerAddr(), s.Ports.Server)
 	defer remoteServerConn.Close()
@@ -459,6 +587,7 @@ func VppConnectUdpServerCloseTest(s *VppUdpProxySuite) {
 	vppProxy.Disconnect()
 	cmd := fmt.Sprintf("test proxy server fifo-size 512k server-uri http://%s/%d", s.VppProxyAddr(), s.Ports.Proxy)
 	Log(vppProxy.Vppctl(cmd))
+	baseline := vppProxy.Vppctl("show session")
 
 	proxyAddress := fmt.Sprintf("%s:%d", s.VppProxyAddr(), s.Ports.Proxy)
 	targetUri := fmt.Sprintf("http://%s:%d/.well-known/masque/udp/%s/%d/", s.VppProxyAddr(), s.Ports.Proxy, s.ServerAddr(), s.Ports.Server)
@@ -474,19 +603,16 @@ func VppConnectUdpServerCloseTest(s *VppUdpProxySuite) {
 	err = c.WriteDgramCapsule(data)
 	AssertNil(err, fmt.Sprint(err))
 
-	proxyClientConn := fmt.Sprintf("[T] %s:%d->%s", s.VppProxyAddr(), s.Ports.Proxy, s.ClientAddr())
-	proxyTargetConn := fmt.Sprintf("[U] %s:", s.Interfaces.Server.Ip4Address)
-	for range 10 {
-		o := vppProxy.Vppctl("show session verbose 2")
-		if !strings.Contains(o, proxyClientConn) {
-			break
-		}
-		time.Sleep(3 * time.Second)
-	}
-	sessions := vppProxy.Vppctl("show session verbose 2")
-	Log(sessions)
-	AssertNotContains(sessions, proxyClientConn, "client-proxy session not closed")
-	AssertNotContains(sessions, proxyTargetConn, "proxy-server session not closed")
+	AssertNil(c.Conn.SetReadDeadline(time.Now().Add(10 * time.Second)))
+	var b [1]byte
+	_, err = c.Conn.Read(b[:])
+	AssertMatchError(err, io.EOF, "proxy must close the tunnel after the target closes")
+
+	// Keep the client socket open so the proxy must expire FIN_WAIT_2.
+	Eventually(func() string {
+		return vppProxy.Vppctl("show session")
+	}, 15*time.Second, 200*time.Millisecond).Should(Equal(baseline), "TCP, HTTP, and UDP sessions must be freed")
+	AssertContains(vppProxy.Vppctl("show tcp stats"), " 1 timeout fin-wait-2")
 }
 
 func VppConnectUdpInvalidTargetTest(s *VppUdpProxySuite) {
@@ -730,6 +856,12 @@ func VppConnectUdpStressMWTest(s *VppUdpProxySuite) {
 	vppProxy.Disconnect()
 
 	vppConnectUdpStressLoad(s)
+}
+
+func setupMasqueWithClientTimeWait(s *MasqueSuite, serverExtraArgs ...string) {
+	var tcpConfig Stanza
+	tcpConfig.NewStanza("tcp").Append("timewait-time 5").Close()
+	s.SetupTestWithClientConfig(tcpConfig, serverExtraArgs...)
 }
 
 func vppConnectProxyClientCheckCleanup(s *MasqueSuite) {
@@ -1036,7 +1168,7 @@ func VppConnectProxyClientTargetUnreachableMWTest(s *MasqueSuite) {
 
 func VppConnectProxyClientServerClosedTcpMWTest(s *MasqueSuite) {
 	s.CpusPerVppContainer = 3
-	s.SetupTest()
+	setupMasqueWithClientTimeWait(s)
 	s.StartNginxServer()
 	clientVpp := s.Containers.VppClient.VppInstance
 	s.ProxyClientConnect("tcp", s.Ports.Nginx)
@@ -1182,7 +1314,7 @@ func VppConnectProxyMemLeakTest(s *MasqueSuite) {
 
 func VppConnectProxyClientStressMWTest(s *MasqueSuite) {
 	s.CpusPerVppContainer = 3
-	s.SetupTest()
+	setupMasqueWithClientTimeWait(s)
 	s.StartNginxServer()
 	s.ProxyClientConnect("tcp", s.Ports.Nginx)
 
@@ -1306,7 +1438,7 @@ func VppConnectProxyHttp3ServerClosedTcpMWTest(s *MasqueSuite) {
 
 func VppConnectProxyHttp3StressMWTest(s *MasqueSuite) {
 	s.CpusPerVppContainer = 3
-	s.SetupTest("http3")
+	setupMasqueWithClientTimeWait(s, "http3")
 	s.StartNginxServer()
 	s.ProxyClientConnect("tcp", s.Ports.Nginx, "http3")
 
@@ -1755,13 +1887,13 @@ func vppConnectProxyFinDrainTcp(s *MasqueSuite, isHttp3 bool) {
 
 func VppConnectProxyHttp2FinDrainTcpMWTest(s *MasqueSuite) {
 	s.CpusPerVppContainer = 3
-	s.SetupTest()
+	setupMasqueWithClientTimeWait(s)
 	vppConnectProxyFinDrainTcp(s, false)
 }
 
 func VppConnectProxyHttp3FinDrainTcpMWTest(s *MasqueSuite) {
 	s.CpusPerVppContainer = 3
-	s.SetupTest("http3")
+	setupMasqueWithClientTimeWait(s, "http3")
 	vppConnectProxyFinDrainTcp(s, true)
 }
 
@@ -1776,6 +1908,8 @@ func VppConnectProxyHttp3StopSendingAfterFinMWTest(s *VppProxySuite) {
 	proxyAddress := net.JoinHostPort(s.VppProxyAddr(), fmt.Sprint(s.Ports.Proxy))
 	targetAddress := net.JoinHostPort(s.ServerAddr(), fmt.Sprint(s.Ports.Server))
 	Log(vpp.Vppctl("test proxy server fifo-size 64k max-fifo-size 64k server-uri https://" + proxyAddress + " http3"))
+	checkCleanup := quicCleanupCheck(timeout, vpp)
+	listenerSessions := vpp.Vppctl("show session")
 
 	payload := bytes.Repeat([]byte("stop-sending-after-fin"), 2048)
 	serverDone, serverReady := runFinDrainTcpServer(targetAddress, timeout, func(conn *net.TCPConn) error {
@@ -1796,12 +1930,29 @@ func VppConnectProxyHttp3StopSendingAfterFinMWTest(s *VppProxySuite) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	resets := make(chan qlog.ResetStreamFrame, 1)
 	conn, err := quic.DialAddr(ctx, proxyAddress,
 		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}},
 		&quic.Config{
 			InitialStreamReceiveWindow: 4096,
 			MaxStreamReceiveWindow:     4096,
 			KeepAlivePeriod:            time.Second,
+			Tracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
+				return http3TraceFunc(func(event qlogwriter.Event) {
+					packet, ok := event.(qlog.PacketReceived)
+					if !ok {
+						return
+					}
+					for _, frame := range packet.Frames {
+						if reset, ok := frame.Frame.(*qlog.ResetStreamFrame); ok {
+							select {
+							case resets <- *reset:
+							default:
+							}
+						}
+					}
+				})
+			},
 		})
 	AssertNil(err)
 	defer conn.CloseWithError(0, "")
@@ -1818,19 +1969,23 @@ func VppConnectProxyHttp3StopSendingAfterFinMWTest(s *VppProxySuite) {
 	AssertHttpStatus(resp, http.StatusOK)
 
 	streamID := fmt.Sprintf(" stream-id 0x%x conn ", stream.StreamID())
-	streamState := func() string {
-		for _, section := range strings.Split(vpp.Vppctl("show session verbose 2"), "\n[") {
+	sessionDetails := func() string { return vpp.Vppctl("show session verbose 2") }
+	streamState := func(output string) string {
+		for section := range strings.SplitSeq(output, "\n[") {
 			if strings.Contains(section, "[Q] stream ") && strings.Contains(section, streamID) {
 				return section
 			}
 		}
 		return ""
 	}
-	Eventually(streamState, timeout, 100*time.Millisecond).Should(And(
-		Or(ContainSubstring("app-tx-closed"), ContainSubstring("snd-side-closed")),
-		MatchRegexp(`app_tx_data_len [1-9]\d*`),
+	Eventually(sessionDetails, timeout, 100*time.Millisecond).Should(And(
+		Not(ContainSubstring("Verbose output suppressed")),
+		WithTransform(streamState, And(
+			ContainSubstring("app-tx-closed"),
+			MatchRegexp(`(?m)^ +pending-ranges \[`),
+		)),
 	), "quic must receive half-close from app while data is pending")
-	Log(streamState())
+	Log(streamState(sessionDetails()))
 
 	select {
 	case err := <-serverDone:
@@ -1840,16 +1995,22 @@ func VppConnectProxyHttp3StopSendingAfterFinMWTest(s *VppProxySuite) {
 	}
 
 	stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
-	Eventually(streamState, timeout, 100*time.Millisecond).Should(Or(
-		BeEmpty(),
-		MatchRegexp(`(?m) pending-ranges\r?$`),
-	), "STOP_SENDING must reset send side after app half-close")
+	// CancelRead ends the local receive side before the peer responds. Use the
+	// packet trace to verify the peer's RESET_STREAM and its error code.
+	var reset qlog.ResetStreamFrame
+	Eventually(resets, timeout).Should(Receive(&reset), "STOP_SENDING must elicit RESET_STREAM")
+	AssertEqual(stream.StreamID(), reset.StreamID)
+	AssertEqual(quic.StreamErrorCode(http3.ErrCodeRequestCanceled), reset.ErrorCode)
 	AssertNil(stream.Close())
 
-	Eventually(streamState, timeout, 100*time.Millisecond).Should(BeEmpty(),
-		"STOP_SENDING after FIN must delete quic stream")
-	Eventually(func() int {
-		return strings.Count(vpp.Vppctl("show session verbose"), "[H3]")
-	}, timeout, 100*time.Millisecond).Should(Equal(1), "only h3 connection should remain")
+	Eventually(sessionDetails, timeout, 100*time.Millisecond).Should(And(
+		Not(ContainSubstring("Verbose output suppressed")),
+		WithTransform(streamState, BeEmpty()),
+		WithTransform(func(output string) int { return strings.Count(output, "[H3]") }, Equal(1)),
+	), "only the HTTP/3 connection should remain after the request stream closes")
 	AssertNil(context.Cause(conn.Context()), "h3 connection must stay open during stream cleanup")
+	AssertNil(conn.CloseWithError(0, ""))
+	checkCleanup()
+	Eventually(func() string { return vpp.Vppctl("show session") }, timeout, 100*time.Millisecond).
+		Should(Equal(listenerSessions), "only the proxy listeners should remain")
 }

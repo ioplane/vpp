@@ -151,6 +151,16 @@ tcp_flight_size (const tcp_connection_t * tc)
 }
 
 /**
+ * Bytes in the tx fifo not yet sent
+ */
+always_inline u32
+tcp_unsent_bytes (tcp_connection_t *tc)
+{
+  u32 n_bytes = transport_max_tx_dequeue (&tc->connection), flight = tc->snd_nxt - tc->snd_una;
+  return n_bytes > flight ? n_bytes - flight : 0;
+}
+
+/**
  * Initial cwnd as per RFC 6928, min (10 * MSS, max (2 * MSS, 14600))
  */
 always_inline u32
@@ -171,14 +181,16 @@ tcp_initial_cwnd (const tcp_connection_t *tc)
 always_inline void
 tcp_cwnd_accumulate (tcp_connection_t * tc, u32 thresh, u32 bytes)
 {
-  tc->cwnd_acc_bytes += bytes;
-  if (tc->cwnd_acc_bytes >= thresh)
+  /* In 64 bits, so credit close to a u32 threshold does not wrap */
+  u64 acc = (u64) tc->cwnd_acc_bytes + bytes;
+
+  if (acc >= thresh)
     {
-      u32 inc = tc->cwnd_acc_bytes / thresh;
-      tc->cwnd_acc_bytes -= inc * thresh;
-      tc->cwnd += inc * tc->snd_mss;
-      tc->cwnd = clib_min (tc->cwnd, tc->tx_fifo_size);
+      u64 inc = acc / thresh;
+      acc -= inc * thresh;
+      tc->cwnd = clib_min ((u64) tc->cwnd + inc * tc->snd_mss, tc->tx_fifo_size);
     }
+  tc->cwnd_acc_bytes = acc;
 }
 
 always_inline u32
@@ -219,6 +231,137 @@ tcp_available_cc_snd_space (const tcp_connection_t * tc)
     return 0;
 
   return available_wnd - flight_size;
+}
+
+/**
+ * Record the end of a flight that permits congestion window growth.
+ *
+ * Only a flight that used cwnd earns growth. The flight is the pipe, not
+ * snd_nxt - snd_una: sacked and lost bytes do not use cwnd. Queued data does
+ * not count, whether the pacer, the cpu or output scheduling holds it back,
+ * so a sender that cannot keep up with cwnd does not grow it.
+ *
+ * @param tc		TCP connection
+ * @param max_dequeue	TX fifo bytes at burst start, including outstanding data
+ */
+always_inline void
+tcp_cc_update_cwnd_limited (tcp_connection_t *tc, u32 max_dequeue)
+{
+  u32 outstanding, pipe, unsent, rwnd_room;
+
+  /* Keep an expired marker close to snd_una across sequence wrap. */
+  if (seq_lt (tc->cwnd_limited_seq, tc->snd_una))
+    tc->cwnd_limited_seq = tc->snd_una;
+
+  /* A smaller receive window, rather than cwnd, constrained the sender. */
+  if (tc->cwnd > tc->snd_wnd)
+    return;
+
+  /* The flight used cwnd. RFC 7661 also allows standard slow-start growth
+   * once the sender has validated more than half of cwnd. */
+  pipe = tcp_flight_size (tc);
+  if (pipe >= tc->cwnd || (tcp_in_slowstart (tc) && pipe > tc->cwnd / 2))
+    {
+      tc->cwnd_limited_seq = tc->snd_nxt;
+      return;
+    }
+
+  /* Or cwnd has less than a segment left for queued data. Queued data counts
+   * only if, as for sending, the receive window has room for a segment. A
+   * sent fin counts in snd_nxt but not in the fifo */
+  outstanding = tc->snd_nxt - tc->snd_una;
+  unsent = max_dequeue > outstanding ? max_dequeue - outstanding : 0;
+  rwnd_room = tc->snd_wnd > outstanding ? tc->snd_wnd - outstanding : 0;
+  if (unsent && rwnd_room >= tc->snd_mss && tc->cwnd - pipe < tc->snd_mss)
+    tc->cwnd_limited_seq = tc->snd_nxt;
+}
+
+/**
+ * Record whether cwnd or the application limited a send burst.
+ *
+ * Apps enqueue without notifying tcp, so it cannot check app-limited state at each write. Running
+ * dry after a burst sets the same marker the next write would, because acks move bytes from flight
+ * to delivered until more data is sent.
+ *
+ * @param tc		tcp connection
+ * @param max_dequeue	tx fifo bytes at burst start, including outstanding data
+ */
+always_inline void
+tcp_cc_check_limited (tcp_connection_t *tc, u32 max_dequeue)
+{
+  tcp_cc_update_cwnd_limited (tc, max_dequeue);
+  if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
+    tcp_bt_check_app_limited (tc, max_dequeue - (tc->snd_nxt - tc->snd_una));
+}
+
+always_inline u32
+tcp_round_snd_space (tcp_connection_t *tc, u32 snd_space)
+{
+  if (PREDICT_FALSE (tc->snd_wnd < tc->snd_mss))
+    {
+      if (!tc->snd_wnd || tc->snd_wnd > snd_space)
+	return 0;
+      /* Sender SWS avoidance, as per RFC9293 sec. 3.8.6.2.1: fill a window smaller than an mss
+       * only if it is at least half of the max window offered or all unsent data fits. If not,
+       * nothing is in flight, so set the persist timer, which sends what fits */
+      if (tc->snd_wnd < tc->snd_wnd_max / 2 && tcp_unsent_bytes (tc) > tc->snd_wnd)
+	{
+	  if (!tcp_timer_is_active (tc, TCP_TIMER_PERSIST))
+	    tcp_persist_timer_set (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc);
+	  return 0;
+	}
+      /* Sending, so stop a persist timer set while the window was too small to send into, or
+       * zero. Once data is in flight, the retransmit timer covers the connection */
+      if (PREDICT_FALSE (tcp_timer_is_active (tc, TCP_TIMER_PERSIST)))
+	tcp_persist_timer_reset (&tcp_get_worker (tc->c_thread_index)->timer_wheel, tc);
+      return tc->snd_wnd;
+    }
+
+  /* If not snd_wnd constrained and we can't write at least a segment,
+   * don't try at all */
+  if (PREDICT_FALSE (snd_space < tc->snd_mss))
+    return snd_space < tc->cwnd ? 0 : snd_space;
+
+  /* round down to mss multiple */
+  return snd_space - (snd_space % tc->snd_mss);
+}
+
+/**
+ * Compute tx window session is allowed to fill.
+ *
+ * Takes into account available send space, snd_mss and the congestion
+ * state of the connection. If possible, the value returned is a multiple
+ * of snd_mss.
+ *
+ * @param tc tcp connection
+ * @return number of bytes session is allowed to write
+ */
+always_inline u32
+tcp_snd_space_inline (tcp_connection_t *tc)
+{
+  int snd_space;
+
+  /* Fast path is disabled when recovery is on. @ref tcp_session_custom_tx
+   * controls both retransmits and the sending of new data while congested
+   */
+  if (PREDICT_FALSE (tcp_in_cong_recovery (tc) || tc->state == TCP_STATE_CLOSED))
+    return 0;
+
+  snd_space = tcp_available_output_snd_space (tc);
+
+  /* Limited transmit. Before recovery, segments that left the network make
+   * room for as many new ones within the peer's window: those sacked, as per
+   * RFC 6675, or without sack, one per dupack for the first two, as per
+   * RFC 3042
+   */
+  if (PREDICT_FALSE (tc->rcv_dupacks || tc->sack_sb.sacked_bytes))
+    {
+      int rcv_space = (int) tc->snd_wnd - (int) (tc->snd_nxt - tc->snd_una);
+      int pipe_space = tcp_available_cc_snd_space (tc);
+
+      snd_space = clib_max (snd_space, clib_min (pipe_space, rcv_space));
+    }
+  return tcp_round_snd_space (tc, snd_space);
 }
 
 always_inline u8

@@ -60,16 +60,15 @@ install(
 
 add_definitions(-fvisibility=hidden)
 
-# Ensure symbols from cJSON are exported
-set_source_files_properties( cJSON.c PROPERTIES
-  COMPILE_DEFINITIONS " CJSON_API_VISIBILITY " )
-
 ##############################################################################
 # vppinfra sources
 ##############################################################################
 set(VPPINFRA_SRCS
   bitmap.c
   bihash_all_vector.c
+  cli.c
+  cli_output.c
+  cli_types.c
   cpu.c
   devicetree.c
   dlmalloc.c
@@ -83,6 +82,7 @@ set(VPPINFRA_SRCS
   hash.c
   heap.c
   interrupt.c
+  json.c
   longjmp.S
   macros.c
   maplog.c
@@ -100,6 +100,7 @@ set(VPPINFRA_SRCS
   random.c
   random_isaac.c
   rbtree.c
+  styled_text.c
   serialize.c
   socket.c
   stack.c
@@ -122,7 +123,6 @@ set(VPPINFRA_SRCS
   vec.c
   vector.c
   vector/toeplitz.c
-  cJSON.c
 )
 
 if (VPP_ALLOC_FREE_INTERCEPT)
@@ -150,9 +150,9 @@ set(VPPINFRA_HEADERS
   cache.h
   callback.h
   callback_data.h
-  cJSON.h
   clib_error.h
   clib.h
+  cli.h
   cpu.h
   crc32.h
   crypto/sha2.h
@@ -175,10 +175,12 @@ set(VPPINFRA_HEADERS
   format.h
   format_ansi.h
   format_table.h
+  styled_text.h
   args.h
   hash.h
   heap.h
   interrupt.h
+  json.h
   lb_hash_hash.h
   llist.h
   lock.h
@@ -288,6 +290,8 @@ if(VPP_BUILD_VPPINFRA_TESTS)
     hash
     heap
     interrupt
+    cli
+    json
     longjmp
     macros
     maplog
@@ -320,6 +324,11 @@ if(VPP_BUILD_VPPINFRA_TESTS)
       LINK_LIBRARIES vppinfra Threads::Threads
       )
   endforeach()
+
+  add_vpp_test(cli_hello
+    SOURCES ../examples/cli-hello/cli_hello.c
+    LINK_LIBRARIES vppinfra
+    )
 endif(VPP_BUILD_VPPINFRA_TESTS)
 
 set(test_files
@@ -327,9 +336,11 @@ set(test_files
   test/aes_ctr.c
   test/aes_gcm.c
   test/poly1305.c
+  test/styled_text.c
   test/array_mask.c
   test/compress.c
   test/count_equal.c
+  test/cpu.c
   test/crc32c.c
   test/dynamic_shuffle.c
   test/index_to_ptr.c

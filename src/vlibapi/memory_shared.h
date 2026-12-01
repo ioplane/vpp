@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2018 Cisco and/or its affiliates.
+ * Copyright (c) 2018-2026 Cisco and/or its affiliates.
  */
 
 #ifndef SRC_VLIBMEMORY_MEMORY_SHARED_H_
 #define SRC_VLIBMEMORY_MEMORY_SHARED_H_
 
 #include <vlibapi/api_common.h>
+#include <vlibapi/api_desc.h>
 #include <vppinfra/error.h>
 
 /* Allocated in shared memory */
@@ -105,9 +106,8 @@ void *vl_mem_api_alloc_as_if_client_w_reg (vl_api_registration_t * reg,
 					   int nbytes);
 void vl_msg_api_free (void *a);
 void vl_msg_api_free_w_region (svm_region_t * vlib_rp, void *a);
-int vl_map_shmem (const char *region_name, int is_vlib);
+int vl_map_shmem (const char *region_name);
 void vl_unmap_shmem (void);
-void vl_unmap_shmem_client (void);
 void vl_register_mapped_shmem_region (svm_region_t * rp);
 void vl_msg_api_send_shmem (svm_queue_t * q, u8 * elem);
 int vl_mem_api_can_send (svm_queue_t * q);
@@ -122,5 +122,8 @@ void vl_set_global_pvt_heap_size (u64 size);
 void vl_set_api_pvt_heap_size (u64 size);
 void vl_init_shmem (svm_region_t * vlib_rp, vl_api_shm_elem_config_t * config,
 		    int is_vlib, int is_private_region);
+
+/* the API descriptors of memclnt.api */
+const vl_api_desc_file_t *vl_memclnt_api_desc (void);
 
 #endif /* SRC_VLIBMEMORY_MEMORY_SHARED_H_ */

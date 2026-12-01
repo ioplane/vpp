@@ -116,6 +116,22 @@ parser.add_argument(
 )
 
 parser.add_argument(
+    "--net-helper-lock-path",
+    default="/tmp/vpp-qemu-net-helper.lock",
+    type=os.path.abspath,
+    help="lock file for namespace and host-interface operations; "
+    "test runners sharing host network resources must use the same file "
+    "(default: %(default)s)",
+)
+
+parser.add_argument(
+    "--net-helper-lock-timeout",
+    type=positive_float_or_default(None),
+    help="network-helper lock acquisition timeout in seconds "
+    "(default: half of --timeout); must be less than --timeout",
+)
+
+parser.add_argument(
     "--failed-dir",
     action="store",
     type=directory,
@@ -178,6 +194,15 @@ parser.add_argument(
     help="explain which tests the --filter expression selects (per-selector "
     "match kind + resolved file/class/function names + the concrete tests), "
     "then exit without building or running anything",
+)
+
+parser.add_argument(
+    "--tolerate-no-test-match",
+    action="store_true",
+    default=False,
+    help="exit successfully when the --filter expression matches no tests "
+    "instead of failing. Use this when bisecting a commit chain where the "
+    "test does not exist yet in every commit.",
 )
 
 default_retries = 0
@@ -331,14 +356,6 @@ parser.add_argument(
 )
 
 parser.add_argument(
-    "--vpp-test-plugin-dir",
-    action="append",
-    type=directory,
-    help="directory containing vpp api test plugins"
-    "(default: derive from VPP_WS_DIR and VPP_TAG)",
-)
-
-parser.add_argument(
     "--extern-plugin-dir",
     action="append",
     type=directory,
@@ -444,6 +461,7 @@ parser.add_argument(
     dest="excluded_plugins",
     required=False,
     action="append",
+    type=lambda name: name.replace("-", "_"),
     default=[],
     help="Exclude the tests that indicate they require this plugin(s)",
 )
@@ -472,6 +490,11 @@ parser.add_argument(
 
 config = parser.parse_args()
 
+if config.net_helper_lock_timeout is None:
+    config.net_helper_lock_timeout = config.timeout / 2
+if not 0 < config.net_helper_lock_timeout < config.timeout:
+    parser.error("--net-helper-lock-timeout must be positive and less than --timeout")
+
 ws = config.vpp_ws_dir
 br = f"{ws}/build-root"
 tag = config.vpp_tag
@@ -490,11 +513,6 @@ libs = ["lib", "lib64"]
 if config.vpp_plugin_dir is None:
     config.vpp_plugin_dir = [
         f"{config.vpp_install_dir}/vpp/{lib}/vpp_plugins" for lib in libs
-    ]
-
-if config.vpp_test_plugin_dir is None:
-    config.vpp_test_plugin_dir = [
-        f"{config.vpp_install_dir}/vpp/{lib}/vpp_api_test_plugins" for lib in libs
     ]
 
 test_dirs = [f"{ws}/test"]

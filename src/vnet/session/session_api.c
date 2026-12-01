@@ -4,7 +4,7 @@
  */
 
 #include <vnet/vnet.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/session/application.h>
 #include <vnet/session/application_interface.h>
 #include <vnet/session/application_local.h>
@@ -14,7 +14,6 @@
 #include <vnet/session/session_sdl.h>
 #include <vnet/ip/ip_types_api.h>
 
-#include <vnet/format_fns.h>
 #include <vnet/session/session.api_enum.h>
 #include <vnet/session/session.api_types.h>
 
@@ -38,8 +37,8 @@ verify_message_len (void *mp, u64 expected_len, char *where)
 
   if (supplied_len < expected_len)
     {
-      log_err ("%s: Supplied message length %d is less than expected %d",
-	       where, supplied_len, expected_len);
+      log_err ("%s: Supplied message length %d is less than expected %lld", where, supplied_len,
+	       expected_len);
       return 0;
     }
   else
@@ -55,7 +54,7 @@ vl_api_session_sdl_add_del_v2_t_handler (vl_api_session_sdl_add_del_v2_t *mp)
   session_rule_add_del_args_t args;
   session_rule_table_add_del_args_t *table_args = &args.table_args;
   int rv = 0;
-  u32 count = clib_net_to_host_u32 (mp->count);
+  u32 count = mp->count;
   u64 expected_len = sizeof (*mp) + count * sizeof (mp->r[0]);
 
   if ((session_main.is_enabled == 0) || (session_sdl_is_enabled () == 0))
@@ -73,13 +72,13 @@ vl_api_session_sdl_add_del_v2_t_handler (vl_api_session_sdl_add_del_v2_t *mp)
   clib_memset (&args, 0, sizeof (args));
   table_args->is_add = mp->is_add;
   args.scope = SESSION_RULE_SCOPE_GLOBAL;
-  args.appns_index = clib_net_to_host_u32 (mp->appns_index);
+  args.appns_index = mp->appns_index;
   for (int i = 0; i < count; i++)
     {
       mp->r[i].tag[sizeof (mp->r[i].tag) - 1] = 0;
       table_args->tag = format (0, "%s", mp->r[i].tag);
       ip_prefix_decode (&mp->r[i].rmt, &table_args->rmt);
-      table_args->action_index = clib_net_to_host_u32 (mp->r[i].action_index);
+      table_args->action_index = mp->r[i].action_index;
 
       rv = vnet_session_rule_add_del (&args);
       vec_free (table_args->tag);
@@ -96,8 +95,7 @@ vl_api_session_sdl_add_del_v2_t_handler (vl_api_session_sdl_add_del_v2_t *mp)
 	      mp->r[j].tag[sizeof (mp->r[j].tag) - 1] = 0;
 	      table_args->tag = format (0, "%s", mp->r[j].tag);
 	      ip_prefix_decode (&mp->r[j].rmt, &table_args->rmt);
-	      table_args->action_index =
-		clib_net_to_host_u32 (mp->r[j].action_index);
+	      table_args->action_index = mp->r[j].action_index;
 	      int rv2 = vnet_session_rule_add_del (&args);
 	      vec_free (table_args->tag);
 	      if (rv2)
@@ -111,7 +109,7 @@ vl_api_session_sdl_add_del_v2_t_handler (vl_api_session_sdl_add_del_v2_t *mp)
     }
 
 done:
-  REPLY_MACRO (VL_API_SESSION_SDL_ADD_DEL_V2_REPLY);
+  REPLY_MACRO_END (VL_API_SESSION_SDL_ADD_DEL_V2_REPLY);
 }
 
 static void
@@ -121,7 +119,7 @@ vl_api_session_sdl_add_del_t_handler (vl_api_session_sdl_add_del_t *mp)
   session_rule_add_del_args_t args;
   session_rule_table_add_del_args_t *table_args = &args.table_args;
   int rv = 0;
-  u32 count = clib_net_to_host_u32 (mp->count);
+  u32 count = mp->count;
   u64 expected_len = sizeof (*mp) + count * sizeof (mp->r[0]);
 
   if ((session_main.is_enabled == 0) || (session_sdl_is_enabled () == 0))
@@ -139,7 +137,7 @@ vl_api_session_sdl_add_del_t_handler (vl_api_session_sdl_add_del_t *mp)
   clib_memset (&args, 0, sizeof (args));
   table_args->is_add = mp->is_add;
   args.scope = SESSION_RULE_SCOPE_GLOBAL;
-  args.appns_index = clib_net_to_host_u32 (mp->appns_index);
+  args.appns_index = mp->appns_index;
   for (int i = 0; i < count; i++)
     {
       mp->r[i].tag[sizeof (mp->r[i].tag) - 1] = 0;
@@ -150,7 +148,7 @@ vl_api_session_sdl_add_del_t_handler (vl_api_session_sdl_add_del_t *mp)
        * correct table
        */
       table_args->rmt.fp_proto = table_args->lcl.fp_proto;
-      table_args->action_index = clib_net_to_host_u32 (mp->r[i].action_index);
+      table_args->action_index = mp->r[i].action_index;
 
       rv = vnet_session_rule_add_del (&args);
       vec_free (table_args->tag);
@@ -168,8 +166,7 @@ vl_api_session_sdl_add_del_t_handler (vl_api_session_sdl_add_del_t *mp)
 	      table_args->tag = format (0, "%s", mp->r[j].tag);
 	      ip_prefix_decode (&mp->r[j].lcl, &table_args->lcl);
 	      table_args->rmt.fp_proto = table_args->lcl.fp_proto;
-	      table_args->action_index =
-		clib_net_to_host_u32 (mp->r[j].action_index);
+	      table_args->action_index = mp->r[j].action_index;
 	      int rv2 = vnet_session_rule_add_del (&args);
 	      vec_free (table_args->tag);
 	      if (rv2)
@@ -183,7 +180,7 @@ vl_api_session_sdl_add_del_t_handler (vl_api_session_sdl_add_del_t *mp)
     }
 
 done:
-  REPLY_MACRO (VL_API_SESSION_SDL_ADD_DEL_REPLY);
+  REPLY_MACRO_END (VL_API_SESSION_SDL_ADD_DEL_REPLY);
 }
 
 static transport_proto_t
@@ -530,13 +527,15 @@ mq_send_add_segment_cb (u32 app_wrk_index, u64 segment_handle)
   session_app_add_segment_msg_t m = { 0 };
   vl_api_registration_t *reg;
   app_worker_t *app_wrk;
+  segment_manager_t *sm;
   fifo_segment_t *fs;
   ssvm_private_t *sp;
   u8 fd_flags = 0;
+  int rv;
 
   app_wrk = app_worker_get (app_wrk_index);
 
-  reg = vl_mem_api_client_index_to_registration (app_wrk->api_client_index);
+  reg = vl_api_mem_client_index_to_registration (app_wrk->api_client_index);
   if (!reg)
     {
       clib_warning ("no api registration for client: %u",
@@ -544,14 +543,20 @@ mq_send_add_segment_cb (u32 app_wrk_index, u64 segment_handle)
       return -1;
     }
 
-  fs = segment_manager_get_segment_w_handle (segment_handle);
+  /* Segment deleted, or its slot reused, before its add went out, so the app doesn't need it. Lock
+   * keeps the segment and its fd until the add is sent */
+  if (!(fs = segment_manager_get_segment_w_handle_and_lock (segment_handle)))
+    return 0;
+  sm = segment_manager_get (segment_manager_handle_sm_index (segment_handle));
+
   sp = &fs->ssvm;
   if (ssvm_type (sp) == SSVM_SEGMENT_MEMFD)
     {
       if (vl_api_registration_file_index (reg) == VL_API_INVALID_FI)
 	{
 	  clib_warning ("can't send memfd fd");
-	  return -1;
+	  rv = -1;
+	  goto done;
 	}
 
       fd_flags |= SESSION_FD_F_MEMFD_SEGMENT;
@@ -563,8 +568,11 @@ mq_send_add_segment_cb (u32 app_wrk_index, u64 segment_handle)
   strncpy ((char *) m.segment_name, (char *) sp->name,
 	   sizeof (m.segment_name) - 1);
 
-  return app_wrk_send_ctrl_evt_fd (app_wrk, SESSION_CTRL_EVT_APP_ADD_SEGMENT, &m, sizeof (m),
-				   sp->fd);
+  rv = app_wrk_send_ctrl_evt_fd (app_wrk, SESSION_CTRL_EVT_APP_ADD_SEGMENT, &m, sizeof (m), sp->fd);
+
+done:
+  segment_manager_segment_reader_unlock (sm);
+  return rv;
 }
 
 static int
@@ -575,7 +583,7 @@ mq_send_del_segment_cb (u32 app_wrk_index, u64 segment_handle)
   app_worker_t *app_wrk;
 
   app_wrk = app_worker_get (app_wrk_index);
-  reg = vl_mem_api_client_index_to_registration (app_wrk->api_client_index);
+  reg = vl_api_mem_client_index_to_registration (app_wrk->api_client_index);
   if (!reg)
     {
       clib_warning ("no registration: %u", app_wrk->api_client_index);
@@ -685,7 +693,7 @@ vl_api_session_enable_disable_t_handler (vl_api_session_enable_disable_t * mp)
 
   if (vnet_session_enable_disable (vm, &args))
     rv = VNET_API_ERROR_INVALID_ARGUMENT;
-  REPLY_MACRO (VL_API_SESSION_ENABLE_DISABLE_REPLY);
+  REPLY_MACRO_END (VL_API_SESSION_ENABLE_DISABLE_REPLY);
 }
 
 static void
@@ -719,7 +727,7 @@ vl_api_session_enable_disable_v2_t_handler (
   if (vnet_session_enable_disable (vm, &args))
     rv = VNET_API_ERROR_INVALID_VALUE;
 
-  REPLY_MACRO (VL_API_SESSION_ENABLE_DISABLE_V2_REPLY);
+  REPLY_MACRO_END (VL_API_SESSION_ENABLE_DISABLE_V2_REPLY);
 }
 
 static void
@@ -730,7 +738,7 @@ vl_api_session_sapi_enable_disable_t_handler (
   int rv = 0;
 
   rv = appns_sapi_enable_disable (mp->is_enable);
-  REPLY_MACRO (VL_API_SESSION_SAPI_ENABLE_DISABLE_REPLY);
+  REPLY_MACRO_END (VL_API_SESSION_SAPI_ENABLE_DISABLE_REPLY);
 }
 
 static void
@@ -768,6 +776,9 @@ vl_api_app_attach_t_handler (vl_api_app_attach_t * mp)
 
   clib_memset (a, 0, sizeof (*a));
   a->api_client_index = mp->client_index;
+  /* the applications send the options in host byte order */
+  for (int i = 0; i < ARRAY_LEN (mp->options); i++)
+    mp->options[i] = clib_host_to_net_u64 (mp->options[i]);
   a->options = mp->options;
   a->session_cb_vft = &session_mq_cb_vft;
   a->namespace_id = vl_api_from_api_to_new_vec (mp, &mp->namespace_id);
@@ -817,17 +828,17 @@ vl_api_app_attach_t_handler (vl_api_app_attach_t * mp)
     }
 
 done:
-  REPLY_MACRO3 (
-    VL_API_APP_ATTACH_REPLY,
-    ((!rv) ? vec_len (((fifo_segment_t *) a->segment)->ssvm.name) : 0), ({
+  REPLY_MACRO3_END (
+    VL_API_APP_ATTACH_REPLY, ((!rv) ? vec_len (((fifo_segment_t *) a->segment)->ssvm.name) : 0), ({
       if (!rv)
 	{
 	  ctrl_thread = n_workers ? 1 : 0;
 	  segp = (fifo_segment_t *) a->segment;
-	  rmp->app_index = clib_host_to_net_u32 (a->app_index);
-	  rmp->app_mq = fifo_segment_msg_q_offset (segp, 0);
+	  rmp->app_index = a->app_index;
+	  /* the offsets and the size are used in host byte order */
+	  rmp->app_mq = clib_net_to_host_u64 (fifo_segment_msg_q_offset (segp, 0));
 	  rmp->vpp_ctrl_mq =
-	    fifo_segment_msg_q_offset (rx_mqs_seg, ctrl_thread);
+	    clib_net_to_host_u64 (fifo_segment_msg_q_offset (rx_mqs_seg, ctrl_thread));
 	  rmp->vpp_ctrl_mq_thread = ctrl_thread;
 	  rmp->n_fds = n_fds;
 	  rmp->fd_flags = fd_flags;
@@ -835,8 +846,8 @@ done:
 	    {
 	      vl_api_vec_to_api_string (segp->ssvm.name, &rmp->segment_name);
 	    }
-	  rmp->segment_size = segp->ssvm.ssvm_size;
-	  rmp->segment_handle = clib_host_to_net_u64 (a->segment_handle);
+	  rmp->segment_size = clib_net_to_host_u32 (segp->ssvm.ssvm_size);
+	  rmp->segment_handle = a->segment_handle;
 	}
     }));
 
@@ -864,19 +875,17 @@ vl_api_app_worker_add_del_t_handler (vl_api_app_worker_add_del_t * mp)
   if (!reg)
     return;
 
-  app = application_get_if_valid (clib_net_to_host_u32 (mp->app_index));
+  app = application_get_if_valid (mp->app_index);
   if (!app)
     {
       rv = VNET_API_ERROR_INVALID_VALUE;
       goto done;
     }
 
-  vnet_app_worker_add_del_args_t args = {
-    .app_index = app->app_index,
-    .wrk_map_index = clib_net_to_host_u32 (mp->wrk_index),
-    .api_client_index = mp->client_index,
-    .is_add = mp->is_add
-  };
+  vnet_app_worker_add_del_args_t args = { .app_index = app->app_index,
+					  .wrk_map_index = mp->wrk_index,
+					  .api_client_index = mp->client_index,
+					  .is_add = mp->is_add };
   rv = vnet_app_worker_add_del (&args);
   if (rv)
     {
@@ -904,17 +913,17 @@ vl_api_app_worker_add_del_t_handler (vl_api_app_worker_add_del_t * mp)
     }
 
 done:
-  REPLY_MACRO3 (
-    VL_API_APP_WORKER_ADD_DEL_REPLY,
-    ((!rv && mp->is_add) ? vec_len (args.segment->name) : 0), ({
+  REPLY_MACRO3_END (
+    VL_API_APP_WORKER_ADD_DEL_REPLY, ((!rv && mp->is_add) ? vec_len (args.segment->name) : 0), ({
       rmp->is_add = mp->is_add;
       rmp->wrk_index = mp->wrk_index;
       if (!rv && mp->is_add)
 	{
-	  rmp->wrk_index = clib_host_to_net_u32 (args.wrk_map_index);
-	  rmp->segment_handle = clib_host_to_net_u64 (args.segment_handle);
+	  rmp->wrk_index = args.wrk_map_index;
+	  rmp->segment_handle = args.segment_handle;
+	  /* the offset is used in host byte order */
 	  rmp->app_event_queue_address =
-	    fifo_segment_msg_q_offset ((fifo_segment_t *) args.segment, 0);
+	    clib_net_to_host_u64 (fifo_segment_msg_q_offset ((fifo_segment_t *) args.segment, 0));
 	  rmp->n_fds = n_fds;
 	  rmp->fd_flags = fd_flags;
 	  if (vec_len (args.segment->name))
@@ -958,7 +967,7 @@ vl_api_application_detach_t_handler (vl_api_application_detach_t * mp)
     }
 
 done:
-  REPLY_MACRO (VL_API_APPLICATION_DETACH_REPLY);
+  REPLY_MACRO_END (VL_API_APPLICATION_DETACH_REPLY);
 }
 
 static void
@@ -976,15 +985,13 @@ vl_api_app_namespace_add_del_t_handler (vl_api_app_namespace_add_del_t * mp)
 
   ns_id = vl_api_from_api_to_new_vec (mp, &mp->namespace_id);
 
-  vnet_app_namespace_add_del_args_t args = {
-    .ns_id = ns_id,
-    .sock_name = 0,
-    .secret = clib_net_to_host_u64 (mp->secret),
-    .sw_if_index = clib_net_to_host_u32 (mp->sw_if_index),
-    .ip4_fib_id = clib_net_to_host_u32 (mp->ip4_fib_id),
-    .ip6_fib_id = clib_net_to_host_u32 (mp->ip6_fib_id),
-    .is_add = 1
-  };
+  vnet_app_namespace_add_del_args_t args = { .ns_id = ns_id,
+					     .sock_name = 0,
+					     .secret = mp->secret,
+					     .sw_if_index = mp->sw_if_index,
+					     .ip4_fib_id = mp->ip4_fib_id,
+					     .ip6_fib_id = mp->ip6_fib_id,
+					     .is_add = 1 };
   rv = vnet_app_namespace_add_del (&args);
   if (!rv)
     {
@@ -998,10 +1005,10 @@ vl_api_app_namespace_add_del_t_handler (vl_api_app_namespace_add_del_t * mp)
   vec_free (ns_id);
 
 done:
-  REPLY_MACRO2 (VL_API_APP_NAMESPACE_ADD_DEL_REPLY, ({
-    if (!rv)
-      rmp->appns_index = clib_host_to_net_u32 (appns_index);
-  }));
+  REPLY_MACRO2_END (VL_API_APP_NAMESPACE_ADD_DEL_REPLY, ({
+		      if (!rv)
+			rmp->appns_index = appns_index;
+		    }));
 }
 
 static void
@@ -1022,32 +1029,30 @@ vl_api_app_namespace_add_del_v2_t_handler (
   mp->namespace_id[sizeof (mp->namespace_id) - 1] = 0;
   ns_id = format (0, "%s", &mp->namespace_id);
 
-  vnet_app_namespace_add_del_args_t args = {
-    .ns_id = ns_id,
-    .sock_name = 0,
-    .secret = clib_net_to_host_u64 (mp->secret),
-    .sw_if_index = clib_net_to_host_u32 (mp->sw_if_index),
-    .ip4_fib_id = clib_net_to_host_u32 (mp->ip4_fib_id),
-    .ip6_fib_id = clib_net_to_host_u32 (mp->ip6_fib_id),
-    .is_add = 1
-  };
+  vnet_app_namespace_add_del_args_t args = { .ns_id = ns_id,
+					     .sock_name = 0,
+					     .secret = mp->secret,
+					     .sw_if_index = mp->sw_if_index,
+					     .ip4_fib_id = mp->ip4_fib_id,
+					     .ip6_fib_id = mp->ip6_fib_id,
+					     .is_add = 1 };
   rv = vnet_app_namespace_add_del (&args);
   if (!rv)
     {
       appns_index = app_namespace_index_from_id (ns_id);
       if (appns_index == APP_NAMESPACE_INVALID_INDEX)
 	{
-	  clib_warning ("app ns lookup failed id:%s", ns_id);
+	  clib_warning ("app ns lookup failed id:%v", ns_id);
 	  rv = VNET_API_ERROR_UNSPECIFIED;
 	}
     }
   vec_free (ns_id);
 
 done:
-  REPLY_MACRO2 (VL_API_APP_NAMESPACE_ADD_DEL_V2_REPLY, ({
-		  if (!rv)
-		    rmp->appns_index = clib_host_to_net_u32 (appns_index);
-		}));
+  REPLY_MACRO2_END (VL_API_APP_NAMESPACE_ADD_DEL_V2_REPLY, ({
+		      if (!rv)
+			rmp->appns_index = appns_index;
+		    }));
 }
 
 static void
@@ -1069,10 +1074,10 @@ vl_api_app_namespace_add_del_v4_t_handler (
   vnet_app_namespace_add_del_args_t args = {
     .ns_id = ns_id,
     .sock_name = sock_name,
-    .secret = clib_net_to_host_u64 (mp->secret),
-    .sw_if_index = clib_net_to_host_u32 (mp->sw_if_index),
-    .ip4_fib_id = clib_net_to_host_u32 (mp->ip4_fib_id),
-    .ip6_fib_id = clib_net_to_host_u32 (mp->ip6_fib_id),
+    .secret = mp->secret,
+    .sw_if_index = mp->sw_if_index,
+    .ip4_fib_id = mp->ip4_fib_id,
+    .ip6_fib_id = mp->ip6_fib_id,
     .is_add = mp->is_add,
   };
   rv = vnet_app_namespace_add_del (&args);
@@ -1081,17 +1086,17 @@ vl_api_app_namespace_add_del_v4_t_handler (
       appns_index = app_namespace_index_from_id (ns_id);
       if (appns_index == APP_NAMESPACE_INVALID_INDEX)
 	{
-	  clib_warning ("app ns lookup failed id:%s", ns_id);
+	  clib_warning ("app ns lookup failed id:%v", ns_id);
 	  rv = VNET_API_ERROR_UNSPECIFIED;
 	}
     }
   vec_free (ns_id);
   vec_free (sock_name);
 done:
-  REPLY_MACRO2 (VL_API_APP_NAMESPACE_ADD_DEL_V4_REPLY, ({
-		  if (!rv)
-		    rmp->appns_index = clib_host_to_net_u32 (appns_index);
-		}));
+  REPLY_MACRO2_END (VL_API_APP_NAMESPACE_ADD_DEL_V4_REPLY, ({
+		      if (!rv)
+			rmp->appns_index = appns_index;
+		    }));
 }
 
 static void
@@ -1125,10 +1130,10 @@ vl_api_app_namespace_add_del_v3_t_handler (
   vnet_app_namespace_add_del_args_t args = {
     .ns_id = ns_id,
     .sock_name = sock_name,
-    .secret = clib_net_to_host_u64 (mp->secret),
-    .sw_if_index = clib_net_to_host_u32 (mp->sw_if_index),
-    .ip4_fib_id = clib_net_to_host_u32 (mp->ip4_fib_id),
-    .ip6_fib_id = clib_net_to_host_u32 (mp->ip6_fib_id),
+    .secret = mp->secret,
+    .sw_if_index = mp->sw_if_index,
+    .ip4_fib_id = mp->ip4_fib_id,
+    .ip6_fib_id = mp->ip6_fib_id,
     .is_add = mp->is_add,
   };
   rv = vnet_app_namespace_add_del (&args);
@@ -1137,7 +1142,7 @@ vl_api_app_namespace_add_del_v3_t_handler (
       appns_index = app_namespace_index_from_id (ns_id);
       if (appns_index == APP_NAMESPACE_INVALID_INDEX)
 	{
-	  clib_warning ("app ns lookup failed id:%s", ns_id);
+	  clib_warning ("app ns lookup failed id:%v", ns_id);
 	  rv = VNET_API_ERROR_UNSPECIFIED;
 	}
     }
@@ -1145,10 +1150,10 @@ vl_api_app_namespace_add_del_v3_t_handler (
   vec_free (sock_name);
   vec_free (api_sock_name);
 done:
-  REPLY_MACRO2 (VL_API_APP_NAMESPACE_ADD_DEL_V3_REPLY, ({
-		  if (!rv)
-		    rmp->appns_index = clib_host_to_net_u32 (appns_index);
-		}));
+  REPLY_MACRO2_END (VL_API_APP_NAMESPACE_ADD_DEL_V3_REPLY, ({
+		      if (!rv)
+			rmp->appns_index = appns_index;
+		    }));
 }
 
 static void
@@ -1170,14 +1175,15 @@ vl_api_session_rule_add_del_t_handler (vl_api_session_rule_add_del_t * mp)
   ip_prefix_decode (&mp->lcl, &table_args->lcl);
   ip_prefix_decode (&mp->rmt, &table_args->rmt);
 
-  table_args->lcl_port = clib_net_to_host_u16 (mp->lcl_port);
-  table_args->rmt_port = clib_net_to_host_u16 (mp->rmt_port);
-  table_args->action_index = clib_net_to_host_u32 (mp->action_index);
+  table_args->lcl_port = mp->lcl_port;
+  table_args->rmt_port = mp->rmt_port;
+  table_args->action_index = mp->action_index;
   table_args->is_add = mp->is_add;
   mp->tag[sizeof (mp->tag) - 1] = 0;
   table_args->tag = format (0, "%s", mp->tag);
-  args.appns_index = clib_net_to_host_u32 (mp->appns_index);
-  args.scope = mp->scope;
+  args.appns_index = mp->appns_index;
+  /* the wire has host byte order here */
+  args.scope = htonl (mp->scope);
   args.transport_proto =
     api_session_transport_proto_decode (&mp->transport_proto) ==
     TRANSPORT_PROTO_UDP ? 1 : 0;
@@ -1190,7 +1196,7 @@ vl_api_session_rule_add_del_t_handler (vl_api_session_rule_add_del_t * mp)
     }
   vec_free (table_args->tag);
 done:
-  REPLY_MACRO (VL_API_SESSION_RULE_ADD_DEL_REPLY);
+  REPLY_MACRO_END (VL_API_SESSION_RULE_ADD_DEL_REPLY);
 }
 
 static void
@@ -1207,7 +1213,7 @@ send_session_rule_details4 (mma_rule_16_t * rule, u8 is_local,
 
   rmp = vl_msg_api_alloc (sizeof (*rmp));
   clib_memset (rmp, 0, sizeof (*rmp));
-  rmp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_SESSION_RULES_DETAILS);
+  rmp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_SESSION_RULES_DETAILS;
   rmp->context = context;
 
   clib_memset (&lcl, 0, sizeof (lcl));
@@ -1221,20 +1227,21 @@ send_session_rule_details4 (mma_rule_16_t * rule, u8 is_local,
 
   ip_prefix_encode (&lcl, &rmp->lcl);
   ip_prefix_encode (&rmt, &rmp->rmt);
-  rmp->lcl_port = clib_host_to_net_u16 (match->lcl_port);
-  rmp->rmt_port = clib_host_to_net_u16 (match->rmt_port);
-  rmp->action_index = clib_host_to_net_u32 (rule->action_index);
-  rmp->scope =
-    is_local ? SESSION_RULE_SCOPE_API_LOCAL : SESSION_RULE_SCOPE_API_GLOBAL;
+  rmp->lcl_port = match->lcl_port;
+  rmp->rmt_port = match->rmt_port;
+  rmp->action_index = rule->action_index;
+  /* the wire has host byte order here */
+  rmp->scope = (vl_api_session_rule_scope_t) ntohl (is_local ? SESSION_RULE_SCOPE_API_LOCAL :
+							       SESSION_RULE_SCOPE_API_GLOBAL);
   rmp->transport_proto = api_session_transport_proto_encode (transport_proto);
-  rmp->appns_index = clib_host_to_net_u32 (appns_index);
+  rmp->appns_index = appns_index;
   if (tag)
     {
       clib_memcpy_fast (rmp->tag, tag, vec_len (tag));
       rmp->tag[vec_len (tag)] = 0;
     }
 
-  vl_api_send_msg (reg, (u8 *) rmp);
+  vl_api_send_msg_end (reg, rmp);
 }
 
 static void
@@ -1251,7 +1258,7 @@ send_session_rule_details6 (mma_rule_40_t * rule, u8 is_local,
 
   rmp = vl_msg_api_alloc (sizeof (*rmp));
   clib_memset (rmp, 0, sizeof (*rmp));
-  rmp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_SESSION_RULES_DETAILS);
+  rmp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_SESSION_RULES_DETAILS;
   rmp->context = context;
 
   clib_memset (&lcl, 0, sizeof (lcl));
@@ -1265,20 +1272,21 @@ send_session_rule_details6 (mma_rule_40_t * rule, u8 is_local,
 
   ip_prefix_encode (&lcl, &rmp->lcl);
   ip_prefix_encode (&rmt, &rmp->rmt);
-  rmp->lcl_port = clib_host_to_net_u16 (match->lcl_port);
-  rmp->rmt_port = clib_host_to_net_u16 (match->rmt_port);
-  rmp->action_index = clib_host_to_net_u32 (rule->action_index);
-  rmp->scope =
-    is_local ? SESSION_RULE_SCOPE_API_LOCAL : SESSION_RULE_SCOPE_API_GLOBAL;
+  rmp->lcl_port = match->lcl_port;
+  rmp->rmt_port = match->rmt_port;
+  rmp->action_index = rule->action_index;
+  /* the wire has host byte order here */
+  rmp->scope = (vl_api_session_rule_scope_t) ntohl (is_local ? SESSION_RULE_SCOPE_API_LOCAL :
+							       SESSION_RULE_SCOPE_API_GLOBAL);
   rmp->transport_proto = api_session_transport_proto_encode (transport_proto);
-  rmp->appns_index = clib_host_to_net_u32 (appns_index);
+  rmp->appns_index = appns_index;
   if (tag)
     {
       clib_memcpy_fast (rmp->tag, tag, vec_len (tag));
       rmp->tag[vec_len (tag)] = 0;
     }
 
-  vl_api_send_msg (reg, (u8 *) rmp);
+  vl_api_send_msg_end (reg, rmp);
 }
 
 static void
@@ -1364,15 +1372,14 @@ send_session_rule_v2_details4 (mma_rule_16_t *rule, u8 is_local,
   if (!rmp)
     return;
   clib_memset (rmp, 0, sizeof (*rmp));
-  rmp->_vl_msg_id =
-    ntohs (REPLY_MSG_ID_BASE + VL_API_SESSION_RULES_V2_DETAILS);
+  rmp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_SESSION_RULES_V2_DETAILS;
   rmp->context = context;
 
-  rmp->count = clib_host_to_net_u32 (appns_index_count);
+  rmp->count = appns_index_count;
   vec_foreach_index (i, appns_index)
     {
       u32 index = *vec_elt_at_index (appns_index, i);
-      rmp->appns_index[i] = clib_host_to_net_u32 (index);
+      rmp->appns_index[i] = index;
     }
 
   clib_memset (&lcl, 0, sizeof (lcl));
@@ -1386,11 +1393,12 @@ send_session_rule_v2_details4 (mma_rule_16_t *rule, u8 is_local,
 
   ip_prefix_encode (&lcl, &rmp->lcl);
   ip_prefix_encode (&rmt, &rmp->rmt);
-  rmp->lcl_port = clib_host_to_net_u16 (match->lcl_port);
-  rmp->rmt_port = clib_host_to_net_u16 (match->rmt_port);
-  rmp->action_index = clib_host_to_net_u32 (rule->action_index);
-  rmp->scope =
-    is_local ? SESSION_RULE_SCOPE_API_LOCAL : SESSION_RULE_SCOPE_API_GLOBAL;
+  rmp->lcl_port = match->lcl_port;
+  rmp->rmt_port = match->rmt_port;
+  rmp->action_index = rule->action_index;
+  /* the wire has host byte order here */
+  rmp->scope = (vl_api_session_rule_scope_t) ntohl (is_local ? SESSION_RULE_SCOPE_API_LOCAL :
+							       SESSION_RULE_SCOPE_API_GLOBAL);
   rmp->transport_proto = api_session_transport_proto_encode (transport_proto);
   if (tag)
     {
@@ -1398,7 +1406,7 @@ send_session_rule_v2_details4 (mma_rule_16_t *rule, u8 is_local,
       rmp->tag[vec_len (tag)] = 0;
     }
 
-  vl_api_send_msg (reg, (u8 *) rmp);
+  vl_api_send_msg_end (reg, rmp);
 }
 
 static void
@@ -1418,15 +1426,14 @@ send_session_rule_v2_details6 (mma_rule_40_t *rule, u8 is_local,
   if (!rmp)
     return;
   clib_memset (rmp, 0, sizeof (*rmp));
-  rmp->_vl_msg_id =
-    ntohs (REPLY_MSG_ID_BASE + VL_API_SESSION_RULES_V2_DETAILS);
+  rmp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_SESSION_RULES_V2_DETAILS;
   rmp->context = context;
 
-  rmp->count = clib_host_to_net_u32 (appns_index_count);
+  rmp->count = appns_index_count;
   vec_foreach_index (i, appns_index)
     {
       u32 index = *vec_elt_at_index (appns_index, i);
-      rmp->appns_index[i] = clib_host_to_net_u32 (index);
+      rmp->appns_index[i] = index;
     }
 
   clib_memset (&lcl, 0, sizeof (lcl));
@@ -1440,11 +1447,12 @@ send_session_rule_v2_details6 (mma_rule_40_t *rule, u8 is_local,
 
   ip_prefix_encode (&lcl, &rmp->lcl);
   ip_prefix_encode (&rmt, &rmp->rmt);
-  rmp->lcl_port = clib_host_to_net_u16 (match->lcl_port);
-  rmp->rmt_port = clib_host_to_net_u16 (match->rmt_port);
-  rmp->action_index = clib_host_to_net_u32 (rule->action_index);
-  rmp->scope =
-    is_local ? SESSION_RULE_SCOPE_API_LOCAL : SESSION_RULE_SCOPE_API_GLOBAL;
+  rmp->lcl_port = match->lcl_port;
+  rmp->rmt_port = match->rmt_port;
+  rmp->action_index = rule->action_index;
+  /* the wire has host byte order here */
+  rmp->scope = (vl_api_session_rule_scope_t) ntohl (is_local ? SESSION_RULE_SCOPE_API_LOCAL :
+							       SESSION_RULE_SCOPE_API_GLOBAL);
   rmp->transport_proto = api_session_transport_proto_encode (transport_proto);
   if (tag)
     {
@@ -1452,7 +1460,7 @@ send_session_rule_v2_details6 (mma_rule_40_t *rule, u8 is_local,
       rmp->tag[vec_len (tag)] = 0;
     }
 
-  vl_api_send_msg (reg, (u8 *) rmp);
+  vl_api_send_msg_end (reg, rmp);
 }
 
 static void
@@ -1538,7 +1546,7 @@ send_session_sdl_v2_details (u32 fei, ip46_address_t *rmt_ip, u16 fp_len,
 
   rmp = vl_msg_api_alloc (sizeof (*rmp));
   clib_memset (rmp, 0, sizeof (*rmp));
-  rmp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_SESSION_SDL_V2_DETAILS);
+  rmp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_SESSION_SDL_V2_DETAILS;
   rmp->context = context;
 
   clib_memset (&rmt, 0, sizeof (rmt));
@@ -1550,15 +1558,15 @@ send_session_sdl_v2_details (u32 fei, ip46_address_t *rmt_ip, u16 fp_len,
   rmt.fp_proto = fp_proto,
 
   ip_prefix_encode (&rmt, &rmp->rmt);
-  rmp->action_index = clib_host_to_net_u32 (action_index);
-  rmp->appns_index = clib_host_to_net_u32 (appns_index);
+  rmp->action_index = action_index;
+  rmp->appns_index = appns_index;
   if (tag)
     {
       clib_memcpy_fast (rmp->tag, tag, vec_len (tag));
       rmp->tag[vec_len (tag)] = 0;
     }
 
-  vl_api_send_msg (reg, (u8 *) rmp);
+  vl_api_send_msg_end (reg, rmp);
 }
 
 static void
@@ -1608,14 +1616,14 @@ send_session_sdl_v3_details (u32 fei, ip46_address_t *rmt_ip, u16 fp_len,
   if (!rmp)
     return;
   clib_memset (rmp, 0, sizeof (*rmp));
-  rmp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_SESSION_SDL_V3_DETAILS);
+  rmp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_SESSION_SDL_V3_DETAILS;
   rmp->context = context;
 
-  rmp->count = clib_host_to_net_u32 (appns_index_count);
+  rmp->count = appns_index_count;
   vec_foreach_index (i, ctx->appns_index)
     {
       appns_index = *vec_elt_at_index (ctx->appns_index, i);
-      rmp->appns_index[i] = clib_host_to_net_u32 (appns_index);
+      rmp->appns_index[i] = appns_index;
     }
 
   clib_memset (&rmt, 0, sizeof (rmt));
@@ -1627,7 +1635,7 @@ send_session_sdl_v3_details (u32 fei, ip46_address_t *rmt_ip, u16 fp_len,
   rmt.fp_proto = fp_proto,
 
   ip_prefix_encode (&rmt, &rmp->rmt);
-  rmp->action_index = clib_host_to_net_u32 (action_index);
+  rmp->action_index = action_index;
 
   if (tag)
     {
@@ -1635,7 +1643,7 @@ send_session_sdl_v3_details (u32 fei, ip46_address_t *rmt_ip, u16 fp_len,
       rmp->tag[vec_len (tag)] = 0;
     }
 
-  vl_api_send_msg (reg, (u8 *) rmp);
+  vl_api_send_msg_end (reg, rmp);
 }
 
 static void
@@ -1681,7 +1689,7 @@ send_session_sdl_details (u32 fei, ip46_address_t *lcl_ip, u16 fp_len,
 
   rmp = vl_msg_api_alloc (sizeof (*rmp));
   clib_memset (rmp, 0, sizeof (*rmp));
-  rmp->_vl_msg_id = ntohs (REPLY_MSG_ID_BASE + VL_API_SESSION_SDL_DETAILS);
+  rmp->_vl_msg_id = REPLY_MSG_ID_BASE + VL_API_SESSION_SDL_DETAILS;
   rmp->context = context;
 
   clib_memset (&lcl, 0, sizeof (lcl));
@@ -1693,15 +1701,15 @@ send_session_sdl_details (u32 fei, ip46_address_t *lcl_ip, u16 fp_len,
   lcl.fp_proto = fp_proto,
 
   ip_prefix_encode (&lcl, &rmp->lcl);
-  rmp->action_index = clib_host_to_net_u32 (action_index);
-  rmp->appns_index = clib_host_to_net_u32 (appns_index);
+  rmp->action_index = action_index;
+  rmp->appns_index = appns_index;
   if (tag)
     {
       clib_memcpy_fast (rmp->tag, tag, vec_len (tag));
       rmp->tag[vec_len (tag)] = 0;
     }
 
-  vl_api_send_msg (reg, (u8 *) rmp);
+  vl_api_send_msg_end (reg, rmp);
 }
 
 static void
@@ -1746,14 +1754,14 @@ vl_api_app_add_cert_key_pair_t_handler (vl_api_app_add_cert_key_pair_t * mp)
       goto done;
     }
 
-  cert_len = clib_net_to_host_u16 (mp->cert_len);
+  cert_len = mp->cert_len;
   if (cert_len > 10000)
     {
       rv = VNET_API_ERROR_INVALID_VALUE;
       goto done;
     }
 
-  certkey_len = clib_net_to_host_u16 (mp->certkey_len);
+  certkey_len = mp->certkey_len;
   if (certkey_len < cert_len)
     {
       rv = VNET_API_ERROR_INVALID_VALUE;
@@ -1775,10 +1783,10 @@ vl_api_app_add_cert_key_pair_t_handler (vl_api_app_add_cert_key_pair_t * mp)
   rv = vnet_app_add_cert_key_pair (a);
 
 done:
-  REPLY_MACRO2 (VL_API_APP_ADD_CERT_KEY_PAIR_REPLY, ({
-    if (!rv)
-      rmp->index = clib_host_to_net_u32 (a->index);
-  }));
+  REPLY_MACRO2_END (VL_API_APP_ADD_CERT_KEY_PAIR_REPLY, ({
+		      if (!rv)
+			rmp->index = a->index;
+		    }));
 }
 
 static void
@@ -1792,7 +1800,7 @@ vl_api_app_del_cert_key_pair_t_handler (vl_api_app_del_cert_key_pair_t * mp)
       rv = VNET_API_ERROR_FEATURE_DISABLED;
       goto done;
     }
-  ckpair_index = clib_net_to_host_u32 (mp->index);
+  ckpair_index = mp->index;
   rv = vnet_app_del_cert_key_pair (ckpair_index);
   if (rv)
     {
@@ -1802,7 +1810,7 @@ vl_api_app_del_cert_key_pair_t_handler (vl_api_app_del_cert_key_pair_t * mp)
     }
 
 done:
-  REPLY_MACRO (VL_API_APP_DEL_CERT_KEY_PAIR_REPLY);
+  REPLY_MACRO_END (VL_API_APP_DEL_CERT_KEY_PAIR_REPLY);
 }
 
 static clib_error_t *
@@ -1830,13 +1838,20 @@ mq_send_add_segment_sapi_cb (u32 app_wrk_index, u64 segment_handle)
 {
   session_app_add_segment_msg_t m = { 0 };
   app_worker_t *app_wrk;
+  segment_manager_t *sm;
   fifo_segment_t *fs;
   ssvm_private_t *sp;
   u8 fd_flags = 0;
+  int rv;
 
   app_wrk = app_worker_get (app_wrk_index);
 
-  fs = segment_manager_get_segment_w_handle (segment_handle);
+  /* Segment deleted, or its slot reused, before its add went out, so the app doesn't need it. Lock
+   * keeps the segment and its fd until the add is sent */
+  if (!(fs = segment_manager_get_segment_w_handle_and_lock (segment_handle)))
+    return 0;
+  sm = segment_manager_get (segment_manager_handle_sm_index (segment_handle));
+
   sp = &fs->ssvm;
   ASSERT (ssvm_type (sp) == SSVM_SEGMENT_MEMFD);
 
@@ -1848,8 +1863,10 @@ mq_send_add_segment_sapi_cb (u32 app_wrk_index, u64 segment_handle)
   strncpy ((char *) m.segment_name, (char *) sp->name,
 	   sizeof (m.segment_name) - 1);
 
-  return app_wrk_send_ctrl_evt_fd (app_wrk, SESSION_CTRL_EVT_APP_ADD_SEGMENT, &m, sizeof (m),
-				   sp->fd);
+  rv = app_wrk_send_ctrl_evt_fd (app_wrk, SESSION_CTRL_EVT_APP_ADD_SEGMENT, &m, sizeof (m), sp->fd);
+
+  segment_manager_segment_reader_unlock (sm);
+  return rv;
 }
 
 static int
@@ -1974,7 +1991,7 @@ done:
       handle->aah_app_wrk_index = app_wrk->wrk_index;
     }
 
-  clib_socket_sendmsg (cs, &msg, sizeof (msg), fds, n_fds);
+  vnet_error_report (clib_socket_sendmsg (cs, &msg, sizeof (msg), fds, n_fds));
   vec_free (a->name);
   vec_free (fds);
 }
@@ -1996,8 +2013,28 @@ sapi_socket_close_w_handle (u32 api_handle)
   cf = clib_file_get (&file_main, handle->aah_file_index);
   clib_file_del (&file_main, cf);
 
-  clib_socket_close (cs);
+  vnet_error_report (clib_socket_close (cs));
+  clib_socket_free (cs);
   appns_sapi_free_socket (app_ns, cs);
+}
+
+/* Closes an app worker's api socket, if its api handle points to one the worker owns */
+void
+sapi_socket_close_app_wrk (app_worker_t *app_wrk)
+{
+  u32 api_handle = app_wrk->api_client_index;
+  app_ns_api_handle_t *handle;
+  app_namespace_t *app_ns;
+  clib_socket_t *cs;
+
+  if (!(app_ns = app_namespace_get_if_valid (api_handle >> 16)))
+    return;
+  if (!(cs = appns_sapi_get_socket (app_ns, api_handle & 0xffff)))
+    return;
+  handle = (app_ns_api_handle_t *) &cs->private_data;
+  if (handle->aah_app_wrk_index != app_wrk->wrk_index)
+    return;
+  sapi_socket_close_w_handle (api_handle);
 }
 
 static void
@@ -2082,37 +2119,39 @@ done:
       handle->aah_app_wrk_index = app_wrk->wrk_index;
     }
 
-  clib_socket_sendmsg (cs, &msg, sizeof (msg), fds, n_fds);
+  vnet_error_report (clib_socket_sendmsg (cs, &msg, sizeof (msg), fds, n_fds));
 }
 
-/* This is a workaround for the case when session layer starts reading
- * the socket before the client actualy sends the data
- */
-static clib_error_t *
-sapi_socket_receive_wait (clib_socket_t *cs, u8 *msg, u32 msg_len)
+typedef struct
 {
-  clib_error_t *err;
-  int n_tries = 5;
+  app_sapi_msg_t msg;
+  u32 data_len;
+} sapi_socket_rx_header_t;
 
-  while (1)
-    {
-      err = clib_socket_recvmsg (cs, msg, msg_len, 0, 0);
-      if (!err)
-	break;
-
-      if (!n_tries)
-	return err;
-
-      n_tries--;
-      usleep (1);
-    }
-
-  return err;
+always_inline sapi_socket_rx_header_t *
+sapi_socket_rx_header (void *rx_buffer)
+{
+  return vec_header (rx_buffer);
 }
 
-static void
+static clib_error_t *
+sapi_socket_read_pending (clib_socket_t *cs)
+{
+  u32 expected_len = sapi_socket_rx_header (cs->rx_buffer)->data_len;
+  clib_error_t *err;
+
+  err = clib_socket_rx (cs, expected_len - vec_len (cs->rx_buffer));
+  if (err)
+    return err;
+  if (clib_socket_rx_end_of_file (cs))
+    return clib_error_return (0, "disconnected (fd %d)", cs->fd);
+
+  return 0;
+}
+
+static clib_error_t *
 sapi_add_del_cert_key_handler (app_namespace_t *app_ns, clib_socket_t *cs,
-			       app_sapi_cert_key_add_del_msg_t *mp)
+			       app_sapi_cert_key_add_del_msg_t *mp, u8 *certkey)
 {
   vnet_app_add_cert_key_pair_args_t _a, *a = &_a;
   app_sapi_cert_key_add_del_reply_msg_t *rmp;
@@ -2122,9 +2161,29 @@ sapi_add_del_cert_key_handler (app_namespace_t *app_ns, clib_socket_t *cs,
   if (mp->is_add)
     {
       const u32 max_certkey_len = 2e4, max_cert_len = 1e4, max_key_len = 1e4;
-      clib_error_t *err;
-      u8 *certkey = 0;
       u32 key_len;
+
+      if (!certkey && mp->certkey_len)
+	{
+	  sapi_socket_rx_header_t *rh;
+	  clib_error_t *err;
+
+	  cs->rx_buffer = vec_new_generic (u8, mp->certkey_len, sizeof (*rh), 0, 0);
+	  rh = sapi_socket_rx_header (cs->rx_buffer);
+	  rh->msg.type = APP_SAPI_MSG_TYPE_ADD_DEL_CERT_KEY;
+	  rh->msg.cert_key_add_del = *mp;
+	  rh->data_len = mp->certkey_len;
+	  vec_reset_length (cs->rx_buffer);
+
+	  err = sapi_socket_read_pending (cs);
+	  if (err)
+	    return err;
+	  if (vec_len (cs->rx_buffer) < mp->certkey_len)
+	    return 0;
+
+	  certkey = cs->rx_buffer;
+	  cs->rx_buffer = 0;
+	}
 
       if (mp->certkey_len > max_certkey_len)
 	{
@@ -2132,23 +2191,13 @@ sapi_add_del_cert_key_handler (app_namespace_t *app_ns, clib_socket_t *cs,
 	  goto send_reply;
 	}
 
-      vec_validate (certkey, mp->certkey_len - 1);
-
-      err = sapi_socket_receive_wait (cs, certkey, mp->certkey_len);
-      if (err)
-	{
-	  clib_error_report (err);
-	  rv = SESSION_E_INVALID;
-	  goto send_reply;
-	}
-
-      if (mp->cert_len > max_cert_len)
+      if (!mp->cert_len || mp->cert_len > max_cert_len)
 	{
 	  rv = SESSION_E_INVALID;
 	  goto send_reply;
 	}
 
-      if (mp->certkey_len < mp->cert_len)
+      if (mp->certkey_len <= mp->cert_len)
 	{
 	  rv = SESSION_E_INVALID;
 	  goto send_reply;
@@ -2167,8 +2216,6 @@ sapi_add_del_cert_key_handler (app_namespace_t *app_ns, clib_socket_t *cs,
       a->cert_len = mp->cert_len;
       a->key_len = key_len;
       rv = vnet_app_add_cert_key_pair (a);
-
-      vec_free (certkey);
     }
   else
     {
@@ -2184,7 +2231,9 @@ send_reply:
   if (!rv && mp->is_add)
     rmp->index = a->index;
 
-  clib_socket_sendmsg (cs, &msg, sizeof (msg), 0, 0);
+  vnet_error_report (clib_socket_sendmsg (cs, &msg, sizeof (msg), 0, 0));
+  vec_free (certkey);
+  return 0;
 }
 
 static void
@@ -2222,18 +2271,33 @@ sapi_sock_read_ready (clib_file_t * cf)
   app_namespace_t *app_ns;
   clib_error_t *err = 0;
   clib_socket_t *cs;
+  u8 *msg_data = 0;
 
   app_ns = app_namespace_get (handle->aah_app_ns_index);
   cs = appns_sapi_get_socket (app_ns, handle->aah_sock_index);
   if (!cs)
     goto error;
 
-  err = clib_socket_recvmsg (cs, &msg, sizeof (msg), 0, 0);
-  if (err)
+  if (cs->rx_buffer)
     {
-      clib_error_free (err);
-      sapi_socket_detach (app_ns, cs);
-      goto error;
+      sapi_socket_rx_header_t *rh;
+
+      err = sapi_socket_read_pending (cs);
+      if (err)
+	goto detach;
+      rh = sapi_socket_rx_header (cs->rx_buffer);
+      if (vec_len (cs->rx_buffer) < rh->data_len)
+	goto error;
+
+      msg = rh->msg;
+      msg_data = cs->rx_buffer;
+      cs->rx_buffer = 0;
+    }
+  else
+    {
+      err = clib_socket_recvmsg (cs, &msg, sizeof (msg), 0, 0);
+      if (err)
+	goto detach;
     }
 
   handle = (app_ns_api_handle_t *) & cs->private_data;
@@ -2249,7 +2313,7 @@ sapi_sock_read_ready (clib_file_t * cf)
       sapi_add_del_worker_handler (app_ns, cs, &msg.worker_add_del);
       break;
     case APP_SAPI_MSG_TYPE_ADD_DEL_CERT_KEY:
-      sapi_add_del_cert_key_handler (app_ns, cs, &msg.cert_key_add_del);
+      err = sapi_add_del_cert_key_handler (app_ns, cs, &msg.cert_key_add_del, msg_data);
       break;
     default:
       clib_warning ("app wrk %u unknown message type: %u",
@@ -2258,6 +2322,13 @@ sapi_sock_read_ready (clib_file_t * cf)
     }
 
   vlib_worker_thread_barrier_release (vm);
+  if (err)
+    goto detach;
+  return 0;
+
+detach:
+  clib_error_free (err);
+  sapi_socket_detach (app_ns, cs);
 
 error:
   return 0;
@@ -2349,7 +2420,7 @@ appns_sapi_del_ns_socket (app_namespace_t *app_ns)
       handle = (app_ns_api_handle_t *) &cs->private_data;
       clib_file_del_by_index (&file_main, handle->aah_file_index);
 
-      clib_socket_close (cs);
+      vnet_error_report (clib_socket_close (cs));
       clib_socket_free (cs);
     }
   pool_free (app_ns->app_sockets);

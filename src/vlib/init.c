@@ -53,7 +53,8 @@ clib_error_t *vlib_sort_init_exit_functions
   u8 *constraint_tuple;
   u8 *this_constraint;
   char *prev_name;
-  u8 **orig, **closure;
+  u8 **orig, **closure = 0;
+  clib_error_t *error = 0;
   uword *p;
   int i, j, k;
   u8 *a_name, *b_name;
@@ -155,7 +156,10 @@ clib_error_t *vlib_sort_init_exit_functions
       this_constraint = constraints[i];
 
       if (comma_split (this_constraint, &a_name, &b_name))
-	return clib_error_return (0, "comma_split failed!");
+	{
+	  error = clib_error_return (0, "comma_split failed!");
+	  goto done;
+	}
 
       p = hash_get_mem (index_by_name, a_name);
       /*
@@ -182,7 +186,6 @@ clib_error_t *vlib_sort_init_exit_functions
 
       /* add a before b to the original set of constraints */
       orig[a_index][b_index] = 1;
-      vec_free (this_constraint);
     }
 
   /* Compute the positive transitive closure of the original constraints */
@@ -215,8 +218,10 @@ again:
 
   /* see if we got a partial order... */
   if (vec_len (result) != n_init_fns)
-    return clib_error_return
-      (0, "Failed to find a suitable init function order!");
+    {
+      error = clib_error_return (0, "Failed to find a suitable init function order!");
+      goto done;
+    }
 
   /*
    * We win.
@@ -237,6 +242,7 @@ again:
       *head = this_reg;
     }
 
+done:
   /* Finally, clean up all the fine data we allocated */
   hash_foreach_pair (hp, index_by_name,
   ({
@@ -246,11 +252,16 @@ again:
   for (i = 0; i < vec_len (keys_to_delete); i++)
     vec_free (keys_to_delete[i]);
   vec_free (keys_to_delete);
+  vec_free (init_f_names);
+  for (i = 0; i < vec_len (constraints); i++)
+    vec_free (constraints[i]);
+  vec_free (constraints);
   hash_free (reg_by_index);
   vec_free (result);
   clib_ptclosure_free (orig);
-  clib_ptclosure_free (closure);
-  return 0;
+  if (closure)
+    clib_ptclosure_free (closure);
+  return error;
 }
 
 /**
@@ -410,11 +421,13 @@ vlib_call_all_config_functions (vlib_main_t * vm,
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
-      u8 *s, *v;
+      u8 *s = 0, *v = 0;
 
       if (!unformat (input, "%s %v", &s, &v) || !(p = hash_get_mem (hash, s)))
 	{
 	  error = clib_error_create ("unknown input `%s %v'", s, v);
+	  vec_free (s);
+	  vec_free (v);
 	  goto done;
 	}
 
@@ -473,13 +486,12 @@ vlib_init_dump (void)
 }
 
 static clib_error_t *
-show_init_function_command_fn (vlib_main_t * vm,
-			       unformat_input_t * input,
-			       vlib_cli_command_t * cmd)
+show_init_function_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   vlib_global_main_t *vgm = vlib_get_global_main ();
-  int which = 1;
-  int verbose = 0;
+  u32 list = cli_index (ctx, "list");
+  int which = list == ~0 ? 1 : list;
+  int verbose = cli_u64 (ctx, "level", cli_flag (ctx, "verbose"));
   int i, n_init_fns;
   _vlib_init_function_list_elt_t *head, *this;
   uword *index_by_name;
@@ -490,22 +502,6 @@ show_init_function_command_fn (vlib_main_t * vm,
   _vlib_init_function_list_elt_t *this_reg = 0;
   hash_pair_t *hp;
   u8 **keys_to_delete = 0;
-
-  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (input, "init"))
-	which = 1;
-      else if (unformat (input, "enter"))
-	which = 2;
-      else if (unformat (input, "exit"))
-	which = 3;
-      else if (unformat (input, "verbose %d", &verbose))
-	;
-      else if (unformat (input, "verbose"))
-	verbose = 1;
-      else
-	break;
-    }
 
   switch (which)
     {
@@ -631,6 +627,7 @@ show_init_function_command_fn (vlib_main_t * vm,
   for (i = 0; i < vec_len (keys_to_delete); i++)
     vec_free (keys_to_delete[i]);
   vec_free (keys_to_delete);
+  vec_free (init_f_names);
   hash_free (reg_by_index);
 
   return 0;
@@ -645,6 +642,12 @@ show_init_function_command_fn (vlib_main_t * vm,
  ?*/
 VLIB_CLI_COMMAND (show_init_function, static) = {
   .path = "show init-function",
-  .short_help = "show init-function [init | enter | exit][verbose [nn]]",
-  .function = show_init_function_command_fn,
+  .short_help = "Show the init functions",
+  .args = CLI_ARGS (CLI_ENUM ("list", CLI_F_OPTIONAL, { "init", "init functions (default)", 1 },
+			      { "enter", "main loop enter functions", 2 },
+			      { "exit", "main loop exit functions", 3 }),
+		    CLI_FLAG ("verbose", .help = "more details"),
+		    CLI_VALUE ("level", cli_type_u32, .flags = CLI_F_OPTIONAL,
+			       .help = "verbosity")),
+  .handler = show_init_function_command_fn,
 };

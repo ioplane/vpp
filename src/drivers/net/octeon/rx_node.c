@@ -15,6 +15,7 @@ typedef struct
   u32 hw_if_index;
   u32 trace_count;
   u32 n_traced;
+  u16 queue_id;
   oct_nix_rx_cqe_desc_t *next_desc;
   u64 parse_w0_or;
   u32 n_left_to_next;
@@ -365,6 +366,7 @@ oct_rx_trace (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  oct_rx_trace_t *tr = vlib_add_trace (vm, node, b, sizeof (*tr));
 	  tr->next_index = ctx->next_index;
 	  tr->sw_if_index = ctx->sw_if_index;
+	  tr->queue_id = ctx->queue_id;
 	  tr->desc = d[i];
 	  ctx->n_traced++;
 	}
@@ -389,6 +391,7 @@ oct_rx_node_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
     .next_index = vnet_dev_get_rx_queue_if_next_index(rxq),
     .sw_if_index = vnet_dev_get_rx_queue_if_sw_if_index (rxq),
     .hw_if_index = vnet_dev_get_rx_queue_if_hw_if_index (rxq),
+    .queue_id = rxq->queue_id,
   }, *ctx = &_ctx;
 
   /* get head and tail from NIX_LF_CQ_OP_STATUS */
@@ -475,6 +478,34 @@ refill:
   return ctx->n_rx_pkts;
 }
 
+static_always_inline int
+oct_rxq_cq_has_entries (oct_rxq_t *crq)
+{
+  oct_nix_lf_cq_op_status_t status;
+
+  status.as_u64 = roc_atomic64_add_sync (crq->cq.wdata, crq->cq.status);
+  return ((status.tail - status.head) & crq->cq.qmask) != 0;
+}
+
+static_always_inline void
+oct_rxq_intr_arm (vlib_main_t *vm, vlib_node_runtime_t *node, vnet_dev_rx_queue_t *rxq)
+{
+  oct_device_t *cd = vnet_dev_get_data (rxq->port->dev);
+  oct_rxq_t *crq = vnet_dev_get_rx_queue_data (rxq);
+
+  if (oct_rxq_cq_has_entries (crq))
+    {
+      vlib_node_set_interrupt_pending (vm, node->node_index);
+      return;
+    }
+
+  roc_nix_rx_queue_intr_enable (cd->nix, rxq->queue_id);
+
+  /* a completion which arrived before the interrupt got enabled */
+  if (oct_rxq_cq_has_entries (crq))
+    vlib_node_set_interrupt_pending (vm, node->node_index);
+}
+
 VNET_DEV_NODE_FN (oct_rx_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
@@ -487,6 +518,9 @@ VNET_DEV_NODE_FN (oct_rx_node)
 	continue;
 
       n_rx += oct_rx_node_inline (vm, node, frame, port, rxq, 0);
+
+      if (PREDICT_FALSE (rxq->interrupt_mode))
+	oct_rxq_intr_arm (vm, node, rxq);
     }
 
   return n_rx;

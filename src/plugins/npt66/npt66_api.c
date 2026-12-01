@@ -6,7 +6,7 @@
 #include <vnet/vnet.h>
 #include <npt66/npt66.api_enum.h>
 #include <npt66/npt66.api_types.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/ip/ip.h>
 #include <vnet/ip/ip_types_api.h>
 #include <vpp/app/version.h>
@@ -37,7 +37,6 @@ bad_sw_if_index:
 }
 
 /* API definitions */
-#include <vnet/format_fns.h>
 #include <npt66/npt66.api.c>
 
 /* Set up the API message handling tables */

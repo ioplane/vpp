@@ -14,7 +14,9 @@ ifndef TEST_DIR
 endif
 
 export TEST_BR = $(TEST_DIR)
-FAILED_DIR=/tmp/vpp-failed-unittests/
+# Test runs keep their files in TMP_DIR, so runs with different ones don't touch each other's
+TEST_TMP_DIR=$(if $(TMP_DIR),$(TMP_DIR),/tmp)
+FAILED_DIR=$(TEST_TMP_DIR)/vpp-failed-unittests/
 VPP_TEST_DIRS=$(shell ls -d $(TEST_DIR) $(EXTERN_TESTS))
 
 FORCE_NO_WIPE=0
@@ -323,6 +325,21 @@ ifneq ($(TMP_DIR),)
 ARG22=--tmp-dir=$(TMP_DIR)
 endif
 
+ARG23=
+ifneq ($(NET_HELPER_LOCK_PATH),)
+ARG23=--net-helper-lock-path="$(NET_HELPER_LOCK_PATH)"
+endif
+
+ARG24=
+ifneq ($(NET_HELPER_LOCK_TIMEOUT),)
+ARG24=--net-helper-lock-timeout=$(NET_HELPER_LOCK_TIMEOUT)
+endif
+
+ARG25=
+ifneq ($(findstring $(TOLERATE_NO_TEST_MATCH),1 y yes),)
+ARG25=--tolerate-no-test-match
+endif
+
 EXC_PLUGINS_ARG=
 ifneq ($(VPP_EXCLUDED_PLUGINS),)
 # convert the comma-separated list into N invocations of the argument to exclude a plugin
@@ -331,13 +348,13 @@ endif
 
 
 
-EXTRA_ARGS=$(ARG0) $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6) $(ARG7) $(ARG8) $(ARG9) $(ARG10) $(ARG11) $(ARG12) $(ARG13) $(ARG14) $(ARG15) $(ARG16) $(ARG17) $(ARG18) $(ARG19) $(ARG20) $(ARG21) $(ARG22)
+EXTRA_ARGS=$(ARG0) $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6) $(ARG7) $(ARG8) $(ARG9) $(ARG10) $(ARG11) $(ARG12) $(ARG13) $(ARG14) $(ARG15) $(ARG16) $(ARG17) $(ARG18) $(ARG19) $(ARG20) $(ARG21) $(ARG22) $(ARG23) $(ARG24) $(ARG25)
 
 RUN_TESTS_ARGS=--failed-dir=$(FAILED_DIR) --verbose=$(V) --jobs=$(TEST_JOBS) --filter=$(TEST) --skip-filter=$(SKIP_TESTS) --retries=$(RETRIES) --venv-dir=$(VENV_PATH) --vpp-ws-dir=$(WS_ROOT) --vpp-tag=$(TAG) --rnd-seed=$(RND_SEED) --vpp-worker-count="$(VPP_WORKER_COUNT)" --keep-pcaps $(PLUGIN_PATH_ARGS) $(EXC_PLUGINS_ARG) $(TEST_PLUGIN_PATH_ARGS) $(EXTRA_ARGS)
 RUN_SCRIPT_ARGS=--python-opts=$(PYTHON_OPTS)
 
 define retest-func
-@rc=0; scripts/run.sh $(RUN_SCRIPT_ARGS) $(RUN_TESTS_ARGS) || rc=$$?; $(VENV_PATH)/bin/python scripts/expand_ppp.py --quiet --discover --basedir=/tmp; if [ $$rc -ne 0 ]; then env FAILED_DIR=$(FAILED_DIR) COMPRESS_FAILED_TEST_LOGS=$(COMPRESS_FAILED_TEST_LOGS) scripts/compress_failed.sh; fi; exit $$rc
+@rc=0; scripts/run.sh $(RUN_SCRIPT_ARGS) $(RUN_TESTS_ARGS) || rc=$$?; $(VENV_PATH)/bin/python scripts/expand_ppp.py --quiet --discover --basedir=$(TEST_TMP_DIR); if [ $$rc -ne 0 ]; then env FAILED_DIR=$(FAILED_DIR) COMPRESS_FAILED_TEST_LOGS=$(COMPRESS_FAILED_TEST_LOGS) scripts/compress_failed.sh; fi; exit $$rc
 endef
 
 sanity: test-dep
@@ -393,8 +410,7 @@ shell: test-dep
 
 .PHONY: reset
 reset:
-	@rm -f /dev/shm/vpp-unittest-*
-	@if [ $(FORCE_NO_WIPE) -eq "0" ] ; then rm -rf /tmp/vpp-unittest-*;  fi
+	@if [ $(FORCE_NO_WIPE) -eq "0" ] ; then rm -rf $(TEST_TMP_DIR)/vpp-unittest-*;  fi
 	@rm -f /tmp/api_post_mortem.*
 	@rm -rf $(FAILED_DIR)
 	@rm -rf /tmp/vpp-vm-tests
@@ -423,8 +439,7 @@ COV_REM_DRIVERS="*rdma*" "*/plugins/af_packet/*" "*/plugins/af_xdp/*" \
 				"*/plugins/perfmon/intel/*" "*/vlib/vmbus/*" \
 				"*/vnet/dev/*" "*/plugins/dev_ena/*" "*/plugins/dev_iavf/*"
 
-COV_REM_UNUSED_FEAT="*/vnet/srp/*" \
-					"*/lawful-intercept/*" "*/lisp/*" "*/plugins/osi/*" \
+COV_REM_UNUSED_FEAT="*/lawful-intercept/*" "*/lisp/*" "*/plugins/osi/*" \
 					"*/plugins/nsh/*"
 
 COV_REM_TODO_NO_TEST="*/vpp-api/client/*" \
@@ -437,16 +452,15 @@ COV_REM_TODO_NO_TEST="*/vpp-api/client/*" \
 				 	 "*/vppinfra/bihash_vec8_8.h" "*/vppinfra/maplog.c" \
 					 "*/vppinfra/format_table.c" "*/vppinfra/timing_wheel.c" \
 					 "*/vppinfra/macros.c" "*/vppinfra/valloc.c" \
-					 "*/vlibapi/jsonformat.c" "*/vppinfra/vector/array_mask.h" \
+					 "*/vppinfra/vector/array_mask.h" \
 					 "*/vppinfra/vector/toeplitz.c" "*/plugins/vrrp/vrrp_packet.h" \
 					 "*/vnet/srv6/sr.h" "*/vlibapi/api_format.c" \
-					 "*/vlibapi/node_serialize.c" "*/plugins/quic/error.c" \
+					 "*/plugins/quic/error.c" \
 					 "*/vnet/ipfix-export/flow_report_classify.h" \
 					 "*/vnet/ip/ip6_ll_types.c" "*/vnet/ip/ip_psh_cksum.h" \
-					 "*/vnet/ip/ip6_hop_by_hop.h" "*/vnet/ip/ip_format_fns.h" \
+					 "*/vnet/ip/ip6_hop_by_hop.h" \
 					 "*/vnet/dpo/classify_dpo.h" "*/vnet/dpo/l3_proxy_dpo.h" \
 					 "*/vnet/ipsec/esp_format.c" "*/vnet/ethernet/sfp.c" \
-					 "*/vnet/ethernet/ethernet_format_fns.h" \
 					 "*/plugins/ikev2/ikev2_format.c" "*/vnet/bier/bier_types.c" \
 					 "*/plugins/ioam/*" "*/plugins/vxlan-gpe/*" "*/plugins/ioam/*" \
 					 "*/api/api_format.c" "*/*/api.c" "*/*/*_api.c" "*/plugins/hs_apps/alpn_*"
@@ -466,7 +480,7 @@ endif
 LCOV_VERSION=$(shell lcov --version | sed -E 's/^lcov: LCOV version ([0-9]+)[.].*/\1/')
 LCOV_IGNORE_ERRORS=
 ifeq ($(LCOV_VERSION),2)
-LCOV_IGNORE_ERRORS=--ignore-errors unused,empty,mismatch,gcov,negative
+LCOV_IGNORE_ERRORS=--ignore-errors unused,empty,mismatch,gcov,negative,inconsistent
 endif
 
 .PHONY: cov-post
@@ -609,6 +623,14 @@ help:
 	@echo "       than <timeout> (in seconds) to finish"
 	@echo "       (default: 600)"
 	@echo ""
+	@echo "   NET_HELPER_LOCK_PATH=<path>"
+	@echo "       shared namespace and host-interface lock file"
+	@echo "       (default: /tmp/vpp-qemu-net-helper.lock)"
+	@echo ""
+	@echo "   NET_HELPER_LOCK_TIMEOUT=<seconds>"
+	@echo "       positive acquisition timeout, shorter than TIMEOUT"
+	@echo "       (default: half of TIMEOUT)"
+	@echo ""
 	@echo "   RETRIES=<n>"
 	@echo "       retry failed tests <n> times"
 	@echo "       (default: 0)"
@@ -706,6 +728,12 @@ help:
 	@echo "       filter expressions, even if they were selected by TEST"
 	@echo ""
 	@echo "       (default: '')"
+	@echo ""
+	@echo "   TOLERATE_NO_TEST_MATCH=[1|y|yes]"
+	@echo "       exit successfully when TEST selects no tests instead of"
+	@echo "       failing. Use this when bisecting a commit chain where the"
+	@echo "       test does not exist yet in every commit"
+	@echo "       (default: no)"
 	@echo ""
 	@echo "   VARIANT=<variant>"
 	@echo "       specify which march node variant to unit test"

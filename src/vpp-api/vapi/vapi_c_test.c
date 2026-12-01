@@ -11,6 +11,7 @@
 #include <check.h>
 #include <vppinfra/string.h>
 #include <vapi/vapi.h>
+#include <vapi/vapi_internal.h>
 #include <vapi/memclnt.api.vapi.h>
 #include <vapi/vlib.api.vapi.h>
 #include <vapi/vpe.api.vapi.h>
@@ -29,8 +30,8 @@ DEFINE_VAPI_MSG_IDS_L2_API_JSON;
 DEFINE_VAPI_MSG_IDS_FAKE_API_JSON;
 
 static char *app_name = NULL;
-static char *api_prefix = NULL;
-static bool use_uds = false;
+static char *api_sock_path = NULL;
+static bool use_socket_only = false;
 static const int max_outstanding_requests = 64;
 static const int response_queue_size = 32;
 
@@ -53,9 +54,8 @@ START_TEST (test_invalid_values)
   ck_assert_ptr_eq (NULL, sv);
   rv = vapi_send (ctx, sv);
   ck_assert_int_eq (VAPI_EINVAL, rv);
-  rv =
-    vapi_connect_ex (ctx, app_name, api_prefix, max_outstanding_requests,
-		     response_queue_size, VAPI_MODE_BLOCKING, true, use_uds);
+  rv = vapi_connect_ex (ctx, app_name, api_sock_path, max_outstanding_requests, response_queue_size,
+			VAPI_MODE_BLOCKING, true, use_socket_only);
   ck_assert_int_eq (VAPI_OK, rv);
   rv = vapi_send (ctx, NULL);
   ck_assert_int_eq (VAPI_EINVAL, rv);
@@ -356,9 +356,8 @@ START_TEST (test_connect)
   vapi_ctx_t ctx;
   vapi_error_e rv = vapi_ctx_alloc (&ctx);
   ck_assert_int_eq (VAPI_OK, rv);
-  rv =
-    vapi_connect_ex (ctx, app_name, api_prefix, max_outstanding_requests,
-		     response_queue_size, VAPI_MODE_BLOCKING, true, use_uds);
+  rv = vapi_connect_ex (ctx, app_name, api_sock_path, max_outstanding_requests, response_queue_size,
+			VAPI_MODE_BLOCKING, true, use_socket_only);
   ck_assert_int_eq (VAPI_OK, rv);
   rv = vapi_disconnect (ctx);
   ck_assert_int_eq (VAPI_OK, rv);
@@ -374,9 +373,8 @@ setup_blocking (void)
 {
   vapi_error_e rv = vapi_ctx_alloc (&ctx);
   ck_assert_int_eq (VAPI_OK, rv);
-  rv =
-    vapi_connect_ex (ctx, app_name, api_prefix, max_outstanding_requests,
-		     response_queue_size, VAPI_MODE_BLOCKING, true, use_uds);
+  rv = vapi_connect_ex (ctx, app_name, api_sock_path, max_outstanding_requests, response_queue_size,
+			VAPI_MODE_BLOCKING, true, use_socket_only);
   ck_assert_int_eq (VAPI_OK, rv);
 }
 
@@ -385,9 +383,8 @@ setup_nonblocking (void)
 {
   vapi_error_e rv = vapi_ctx_alloc (&ctx);
   ck_assert_int_eq (VAPI_OK, rv);
-  rv = vapi_connect_ex (ctx, app_name, api_prefix, max_outstanding_requests,
-			response_queue_size, VAPI_MODE_NONBLOCKING, true,
-			use_uds);
+  rv = vapi_connect_ex (ctx, app_name, api_sock_path, max_outstanding_requests, response_queue_size,
+			VAPI_MODE_NONBLOCKING, true, use_socket_only);
   ck_assert_int_eq (VAPI_OK, rv);
 }
 
@@ -951,6 +948,53 @@ START_TEST (test_unsupported)
 
 END_TEST;
 
+/*
+ * Unregistered vl_msg_ids must map to VAPI_INVALID_MSG_ID. Unwritten slots
+ * hold heap leftovers or zeros, and zero is a valid id, so this fails without
+ * the table initialization.
+ */
+START_TEST (test_unknown_msg_ids)
+{
+  printf ("--- Unknown message ids ---\n");
+  const size_t count = vapi_get_message_count ();
+  u8 *known = NULL; /* indexed by vl_msg_id */
+  size_t n_unknown = 0;
+  vapi_msg_id_t id;
+  u16 vl_id;
+
+  for (id = 0; id < count; ++id)
+    {
+      vl_id = vapi_lookup_vl_msg_id (ctx, id);
+      if (UINT16_MAX == vl_id)
+	{
+	  /* message not available in this VPP, e.g. test_fake_msg */
+	  continue;
+	}
+      vec_validate_init_empty (known, vl_id, 0);
+      known[vl_id] = 1;
+      /* known messages must round-trip */
+      ck_assert_int_eq (id, vapi_lookup_vapi_msg_id_t (ctx, vl_id));
+    }
+
+  for (vl_id = 0; vl_id < vec_len (known); ++vl_id)
+    {
+      if (known[vl_id])
+	{
+	  continue;
+	}
+      ++n_unknown;
+      id = vapi_lookup_vapi_msg_id_t (ctx, vl_id);
+      ck_assert_msg (VAPI_INVALID_MSG_ID == id, "vl_msg_id %u -> %u, want VAPI_INVALID_MSG_ID",
+		     (unsigned) vl_id, (unsigned) id);
+    }
+  /* the test would be vacuous if this client knew every VPP message */
+  ck_assert (n_unknown > 0);
+
+  vec_free (known);
+}
+
+END_TEST;
+
 START_TEST (test_api_strings)
 {
   printf ("--- Invalid api strings ---\n");
@@ -1059,6 +1103,7 @@ test_suite (void)
   TCase *tc_unsupported = tcase_create ("Unsupported message");
   tcase_add_checked_fixture (tc_unsupported, setup_blocking, teardown);
   tcase_add_test (tc_unsupported, test_unsupported);
+  tcase_add_test (tc_unsupported, test_unknown_msg_ids);
   suite_add_tcase (s, tc_unsupported);
 
   TCase *tc_dynamic = tcase_create ("Dynamic message size");
@@ -1077,18 +1122,18 @@ main (int argc, char *argv[])
       return EXIT_FAILURE;
     }
   app_name = argv[1];
-  api_prefix = argv[2];
-  if (!strcmp (argv[3], "shm"))
-    use_uds = 0;
-  else if (!strcmp (argv[3], "uds"))
-    use_uds = 1;
+  api_sock_path = argv[2];
+  if (!strcmp (argv[3], "memfd"))
+    use_socket_only = 0;
+  else if (!strcmp (argv[3], "socket"))
+    use_socket_only = 1;
   else
     {
-      printf ("Unrecognised required argument '%s', expected 'uds' or 'shm'.",
-	      argv[3]);
+      printf ("Unrecognised required argument '%s', expected 'socket' or 'memfd'.\n", argv[3]);
       return EXIT_FAILURE;
     }
-  printf ("App name: `%s', API prefix: `%s'\n", app_name, api_prefix);
+  printf ("App name: `%s', API socket: `%s', messages over the socket %d\n", app_name,
+	  api_sock_path, use_socket_only);
 
   int number_failed;
   Suite *s;

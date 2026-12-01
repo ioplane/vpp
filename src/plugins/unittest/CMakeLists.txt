@@ -33,6 +33,8 @@ add_vpp_plugin(unittest
   crypto/rfc4231.c
   crypto/sha.c
   crypto_test.c
+  crypto_test_async_perf.c
+  crypto_test_sync_perf.c
   fib_test.c
   gso_test.c
   hash_test.c
@@ -61,6 +63,7 @@ add_vpp_plugin(unittest
   tcp_test.c
   test_buffer.c
   time_test.c
+  tls_test.c
   unittest.c
   udp_test.c
   util_test.c

@@ -15,14 +15,13 @@
 
 #include <utils/debug.h>
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <threading/thread.h>
 #include <threading/mutex.h>
 
 #define vl_typedefs
-#define vl_endianfun
 /* Include the (first) vlib-api API definition layer */
-#include <vlibmemory/vl_memory_api_h.h>
+#include <vlibapi/vl_memory_api_h.h>
 /* Include the current layer (third) vpp API definition layer */
 #include <vpp/api/vpe_types.api.h>
 #include <vpp/api/vpe.api.h>
@@ -34,7 +33,6 @@
 #include <vnet/interface.api_enum.h>
 #include <vnet/interface.api_types.h>
 #undef vl_typedefs
-#undef vl_endianfun
 
 #include "kernel_vpp_net.h"
 #include "kernel_vpp_shared.h"
@@ -515,16 +513,14 @@ METHOD (kernel_net_t, del_ip, status_t, private_kernel_vpp_net_t *this,
   return NOT_SUPPORTED;
 }
 
-METHOD (kernel_net_t, add_route, status_t, private_kernel_vpp_net_t *this,
-	chunk_t dst_net, u_int8_t prefixlen, host_t *gateway, host_t *src_ip,
-	char *if_name)
+METHOD (kernel_net_t, add_route, status_t, private_kernel_vpp_net_t *this, chunk_t dst_net,
+	u_int8_t prefixlen, host_t *gateway, host_t *src_ip, char *if_name, bool pass)
 {
   return manage_route (this, TRUE, dst_net, prefixlen, gateway, if_name);
 }
 
-METHOD (kernel_net_t, del_route, status_t, private_kernel_vpp_net_t *this,
-	chunk_t dst_net, u_int8_t prefixlen, host_t *gateway, host_t *src_ip,
-	char *if_name)
+METHOD (kernel_net_t, del_route, status_t, private_kernel_vpp_net_t *this, chunk_t dst_net,
+	u_int8_t prefixlen, host_t *gateway, host_t *src_ip, char *if_name, bool pass)
 {
   return manage_route (this, FALSE, dst_net, prefixlen, gateway, if_name);
 }

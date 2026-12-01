@@ -1,12 +1,17 @@
 package hst
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -15,11 +20,12 @@ import (
 	"time"
 
 	containerTypes "github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-units"
 	"github.com/edwarnicke/exechelper"
+	"github.com/google/shlex"
 	"github.com/onsi/ginkgo/v2"
 )
 
@@ -30,6 +36,12 @@ var (
 // runLabel is set on every container so cleanup can target one run without
 // matching on container names.
 const runLabel = "io.fd.hs-test.run"
+
+const (
+	containerStartupTimeout     = 10 * time.Second
+	containerStartupPoll        = 50 * time.Millisecond
+	containerStartupDiagnostics = 2 * time.Second
+)
 
 type Volume struct {
 	HostDir          string
@@ -137,19 +149,6 @@ func (c *Container) GetContainerWorkDir() (res string) {
 	return
 }
 
-func (c *Container) getContainerArguments() string {
-	args := "--ulimit nofile=90000:90000 --cap-add=NET_ADMIN --cap-add=SYS_RESOURCE " +
-		"--cap-add=IPC_LOCK --cap-add=SYS_PTRACE --device /dev/net/tun:/dev/net/tun --device /dev/vhost-net:/dev/vhost-net"
-	args += c.getVolumesAsCliOption()
-	args += c.getEnvVarsAsCliOption()
-	if (*IsVppDebug || *IsCoverage) && *VppSourceFileDir != "" {
-		args += fmt.Sprintf(" -v %s:%s", *VppSourceFileDir, *VppSourceFileDir)
-	}
-	args += " --name " + c.Name + " " + c.Image
-	args += " " + c.ExtraRunningArgs
-	return args
-}
-
 func (c *Container) PullDockerImage(name string, ctx context.Context) {
 	// "func (*Client) ImagePull" doesn't work, returns "No such image"
 	Log("Pulling image: " + name)
@@ -250,49 +249,87 @@ func (c *Container) allocateCpus() {
 	Log("Allocated CPUs " + fmt.Sprint(c.AllocatedCpus) + " to container " + c.Name)
 }
 
-// Starts a container
+// Start waits for Docker to start the container process. Callers check application readiness.
 func (c *Container) Start() error {
+	ctx, cancel := context.WithTimeout(c.ctx, containerStartupTimeout)
+	defer cancel()
+
+	var state *containerTypes.State
 	var err error
-	var nTries int
-
-	for nTries = 0; nTries < 5; nTries++ {
-		err = c.Suite.Docker.ContainerStart(c.ctx, c.ID, containerTypes.StartOptions{})
+	startErr := c.Suite.Docker.ContainerStart(ctx, c.ID, containerTypes.StartOptions{})
+	if startErr == nil {
+		state, err = c.waitForStartup(ctx)
 		if err == nil {
-			break
+			Log("Container %s is %s", c.Name, state.Status)
+			return nil
 		}
-		Log("Error while starting " + c.Name + ". Retrying...")
-		time.Sleep(1 * time.Second)
-	}
-	if nTries >= 5 {
-		return err
 	}
 
-	// wait for container to start
-	time.Sleep(500 * time.Millisecond)
+	// Give diagnostics their own deadline so they are available after a startup timeout.
+	diagnosticCtx, cancelDiagnostics := context.WithTimeout(c.ctx, containerStartupDiagnostics)
+	defer cancelDiagnostics()
+	if startErr != nil {
+		err = fmt.Errorf("Docker start failed: %w", startErr)
+		var inspectErr error
+		state, inspectErr = c.inspectState(diagnosticCtx)
+		if inspectErr != nil {
+			err = fmt.Errorf("%w (could not inspect state: %v)", err, inspectErr)
+		}
+	}
 
-	// check if container exited right after startup.
-	// the name filter is a regex; anchor it so it cannot match a concurrent run's
-	// containers
-	containers, err := c.Suite.Docker.ContainerList(c.ctx, containerTypes.ListOptions{
-		All:     true,
-		Filters: filters.NewArgs(filters.Arg("name", "^/"+regexp.QuoteMeta(c.Name)+"$")),
-	})
+	details := "state unavailable"
+	if state != nil {
+		details = fmt.Sprintf("state=%q, exit code=%d, Docker error=%q, OOM killed=%t",
+			state.Status, state.ExitCode, state.Error, state.OOMKilled)
+	}
+	err = fmt.Errorf("container %s (%s) startup failed: %w (%s)", c.Name, c.ID, err, details)
+	logs, logErr := c.log(diagnosticCtx, 20)
+	if logErr != nil {
+		logs += fmt.Sprintf("\nDocker logs error: %v", logErr)
+	}
+	if logs != "" {
+		return fmt.Errorf("%w\nContainer logs:\n%s", err, logs)
+	}
+	return err
+}
+
+func (c *Container) inspectState(ctx context.Context) (*containerTypes.State, error) {
+	inspection, err := c.Suite.Docker.ContainerInspect(ctx, c.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(containers) == 0 {
-		return fmt.Errorf("container %s not found after start", c.Name)
+	if inspection.ContainerJSONBase == nil || inspection.State == nil {
+		return nil, errors.New("Docker inspect response has no container state")
 	}
+	return inspection.State, nil
+}
 
-	Log("Container '%s': %s", c.Name, containers[0].Status)
-	if !(strings.Contains(strings.ToLower(containers[0].Status), "up") ||
-		strings.Contains(strings.ToLower(containers[0].Status), "created") ||
-		strings.Contains(strings.ToLower(containers[0].Status), "exited (")) {
-		Log("Container details: " + fmt.Sprint(containers[0]))
-		return fmt.Errorf("Container %s exited: '%s'", c.Name, containers[0].Status)
+func (c *Container) waitForStartup(ctx context.Context) (*containerTypes.State, error) {
+	var state *containerTypes.State
+	for ctx.Err() == nil {
+		current, err := c.inspectState(ctx)
+		if err != nil {
+			return state, fmt.Errorf("Docker inspect failed: %w", err)
+		}
+		state = current
+		if state.Error != "" {
+			return state, errors.New("Docker reported a container startup error")
+		}
+		// Foreground jobs may finish before the first inspect. The test owns
+		// their result, including an intentional nonzero exit code.
+		if state.Status == containerTypes.StateRunning ||
+			(!c.RunDetached && state.Status == containerTypes.StateExited) {
+			return state, nil
+		}
+		if state.Status != containerTypes.StateCreated && state.Status != containerTypes.StateRestarting {
+			return state, errors.New("unexpected container state during startup")
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(containerStartupPoll):
+		}
 	}
-
-	return nil
+	return state, fmt.Errorf("waiting for Docker container startup: %w", ctx.Err())
 }
 
 func (c *Container) GetOutput() (string, string) {
@@ -321,30 +358,8 @@ func (c *Container) GetOutput() (string, string) {
 	return stdout, stderr
 }
 
-func (c *Container) prepareCommand() (string, error) {
-	if c.Name == "" {
-		return "", fmt.Errorf("run container failed: name is blank")
-	}
-
-	cmd := "docker exec "
-	if c.RunDetached {
-		cmd += " -d"
-	}
-
-	cmd += " " + c.getContainerArguments()
-
-	Log(cmd)
-	return cmd, nil
-}
-
 func (c *Container) CombinedOutput() (string, error) {
-	cmd, err := c.prepareCommand()
-	if err != nil {
-		return "", err
-	}
-
-	byteOutput, err := exechelper.CombinedOutput(cmd)
-	return string(byteOutput), err
+	return c.execCombined(c.ctx, true, c.RunDetached, c.ExtraRunningArgs)
 }
 
 // Creates and starts a container
@@ -422,32 +437,8 @@ func (c *Container) getVolumesAsSlice() []string {
 	return volumeSlice
 }
 
-func (c *Container) getVolumesAsCliOption() string {
-	cliOption := ""
-
-	if len(c.Volumes) > 0 {
-		for _, volume := range c.Volumes {
-			cliOption += fmt.Sprintf(" -v %s:%s", volume.HostDir, volume.ContainerDir)
-		}
-	}
-
-	return cliOption
-}
-
 func (c *Container) AddEnvVar(name string, value string) {
 	c.EnvVars[name] = value
-}
-
-func (c *Container) getEnvVarsAsCliOption() string {
-	cliOption := ""
-	if len(c.EnvVars) == 0 {
-		return cliOption
-	}
-
-	for name, value := range c.EnvVars {
-		cliOption += fmt.Sprintf(" -e %s=%s", name, value)
-	}
-	return cliOption
 }
 
 func (c *Container) getEnvVars() []string {
@@ -472,44 +463,44 @@ func (c *Container) newVppInstance(cpus []int, additionalConfigs ...Stanza) (*Vp
 	return vpp, nil
 }
 
-func (c *Container) copy(sourceFileName string, targetFileName string) error {
-	cmd := exec.Command("docker", "cp", sourceFileName, c.Name+":"+targetFileName)
-	return cmd.Run()
+func (c *Container) CreateFile(destFileName string, content string) error {
+	return c.createFileWithMode(destFileName, content, 0644)
 }
 
-func (c *Container) CreateFile(destFileName string, content string) error {
-	f, err := os.CreateTemp("/tmp", "hst-config"+Ppid)
-	if err != nil {
+func (c *Container) createFileWithMode(destFileName, content string, mode os.FileMode) error {
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	if err := writer.WriteHeader(&tar.Header{
+		Name:    path.Base(destFileName),
+		Mode:    int64(mode.Perm()),
+		Size:    int64(len(content)),
+		ModTime: time.Now().Truncate(time.Second),
+	}); err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	if _, err := io.WriteString(writer, content); err != nil {
+		return err
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
 
-	if _, err := f.Write([]byte(content)); err != nil {
-		return err
+	if err := c.Suite.Docker.CopyToContainer(c.ctx, c.Name, path.Dir(destFileName), &archive, containerTypes.CopyToContainerOptions{}); err != nil {
+		return fmt.Errorf("copy %s to %s: %w", destFileName, c.Name, err)
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	c.copy(f.Name(), destFileName)
-	if err = os.Chmod(f.Name(), 0666); err != nil {
-		return err
-	}
-
 	return nil
 }
 
 func (c *Container) CreateFileInWorkDir(fileName string, contents string) error {
-	file, err := os.Create(c.GetHostWorkDir() + "/" + fileName)
-	if err != nil {
+	hostWorkDir := c.GetHostWorkDir()
+	if hostWorkDir == "" {
+		return fmt.Errorf("container %s has no shared work directory", c.Name)
+	}
+	filePath := filepath.Join(hostWorkDir, fileName)
+	if err := os.WriteFile(filePath, []byte(contents), 0644); err != nil {
 		return err
 	}
-	defer file.Close()
-	_, err = file.Write([]byte(contents))
-	if err != nil {
-		return err
-	}
-	return nil
+	return os.Chmod(filePath, 0644)
 }
 
 func (c *Container) GetFile(sourceFileName, targetFileName string) error {
@@ -517,106 +508,164 @@ func (c *Container) GetFile(sourceFileName, targetFileName string) error {
 	return cmd.Run()
 }
 
-/*
- * Executes in detached mode so that the started application can continue to run
- * without blocking execution of test
- */
+// ExecServer starts a command without waiting for it to exit.
 func (c *Container) ExecServer(useEnvVars bool, command any, arguments ...any) {
-	var envVars string
-	var serverCommand string
-	if len(arguments) > 0 {
-		serverCommand = fmt.Sprintf(fmt.Sprint(command), arguments...)
-	} else {
-		serverCommand = fmt.Sprint(command)
-	}
-	if useEnvVars {
-		envVars = c.getEnvVarsAsCliOption()
-	} else {
-		envVars = ""
-	}
-	containerExecCommand := fmt.Sprintf("docker exec -d %s %s %s", envVars, c.Name, serverCommand)
 	ginkgo.GinkgoHelper()
-	Log(containerExecCommand)
-	AssertNil(exechelper.Run(containerExecCommand))
+	_, err := c.execCombined(c.ctx, useEnvVars, true, formatExecCommand(command, arguments))
+	AssertNil(err)
 }
 
 func (c *Container) Exec(useEnvVars bool, command any, arguments ...any) (string, error) {
-	var envVars string
-	var serverCommand string
-	if len(arguments) > 0 {
-		serverCommand = fmt.Sprintf(fmt.Sprint(command), arguments...)
-	} else {
-		serverCommand = fmt.Sprint(command)
-	}
-	if useEnvVars {
-		envVars = c.getEnvVarsAsCliOption()
-	} else {
-		envVars = ""
-	}
-	containerExecCommand := fmt.Sprintf("docker exec %s %s %s", envVars, c.Name, serverCommand)
 	ginkgo.GinkgoHelper()
-	Log(containerExecCommand)
-	byteOutput, err := exechelper.CombinedOutput(containerExecCommand)
-	return string(byteOutput), err
+	return c.execCombined(c.ctx, useEnvVars, false, formatExecCommand(command, arguments))
 }
 
-// Returns outputBuffer.String(), errorBuffer.String(), error. Runs commands with 'stdbuf -oL'.
+// ExecLineBuffered runs a command with stdbuf -oL and captures stdout and stderr separately.
 func (c *Container) ExecLineBuffered(ctx context.Context, useEnvVars bool, command any, arguments ...any) (string, string, error) {
-	var envVars string
-	outputBuffer := bytes.NewBuffer([]byte{})
-	errBuffer := bytes.NewBuffer([]byte{})
-	var serverCommand string
-	if len(arguments) > 0 {
-		serverCommand = fmt.Sprintf(fmt.Sprint(command), arguments...)
-	} else {
-		serverCommand = fmt.Sprint(command)
-	}
-	if useEnvVars {
-		envVars = c.getEnvVarsAsCliOption()
-	} else {
-		envVars = ""
-	}
-
-	containerExecCommand := fmt.Sprintf("docker exec %s %s stdbuf -oL %s", envVars, c.Name, serverCommand)
 	ginkgo.GinkgoHelper()
-	Log(containerExecCommand)
-	err := exechelper.Run(containerExecCommand, exechelper.WithContext(ctx),
-		exechelper.WithStdout(outputBuffer), exechelper.WithStderr(errBuffer))
-
-	// ignore SIGKILL errors
-	if IsKilledError(err) {
-		Log("'%v' error ignored (context cancelled)", err)
-		err = nil
+	cmd, err := shlex.Split("stdbuf -oL " + formatExecCommand(command, arguments))
+	if err != nil {
+		return "", "", err
 	}
-
-	return outputBuffer.String(), errBuffer.String(), err
+	var stdout, stderr bytes.Buffer
+	err = c.exec(ctx, useEnvVars, false, cmd, &stdout, &stderr)
+	return stdout.String(), stderr.String(), err
 }
 
 func (c *Container) ExecContext(ctx context.Context, useEnvVars bool, command any, arguments ...any) (string, error) {
-	var envVars string
-	var serverCommand string
+	ginkgo.GinkgoHelper()
+	return c.execCombined(ctx, useEnvVars, false, formatExecCommand(command, arguments))
+}
+
+func formatExecCommand(command any, arguments []any) string {
+	cmd := fmt.Sprint(command)
 	if len(arguments) > 0 {
-		serverCommand = fmt.Sprintf(fmt.Sprint(command), arguments...)
-	} else {
-		serverCommand = fmt.Sprint(command)
+		return fmt.Sprintf(cmd, arguments...)
+	}
+	return cmd
+}
+
+func (c *Container) execCombined(ctx context.Context, useEnvVars, detached bool, command string) (string, error) {
+	cmd, err := shlex.Split(command)
+	if err != nil {
+		return "", err
+	}
+	var output bytes.Buffer
+	err = c.exec(ctx, useEnvVars, detached, cmd, &output, &output)
+	return output.String(), err
+}
+
+type containerExecExitError int
+
+func (e containerExecExitError) Error() string {
+	return fmt.Sprintf("exit status %d", e)
+}
+
+func (e containerExecExitError) ExitCode() int {
+	return int(e)
+}
+
+func (c *Container) exec(ctx context.Context, useEnvVars, detached bool, cmd []string, stdout, stderr io.Writer) error {
+	if len(cmd) == 0 {
+		return errors.New("container exec requires a command")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	Log("Exec in %s (detached=%t): %q", c.Name, detached, cmd)
+	docker := c.Suite.Docker
+	options := containerTypes.ExecOptions{
+		Cmd:          cmd,
+		Detach:       detached,
+		AttachStdout: !detached,
+		AttachStderr: !detached,
 	}
 	if useEnvVars {
-		envVars = c.getEnvVarsAsCliOption()
-	} else {
-		envVars = ""
-	}
-	containerExecCommand := fmt.Sprintf("docker exec %s %s %s", envVars, c.Name, serverCommand)
-	ginkgo.GinkgoHelper()
-	Log(containerExecCommand)
-	byteOutput, err := exechelper.CombinedOutput(containerExecCommand, exechelper.WithContext(ctx))
-
-	// ignore SIGKILL errors
-	if IsKilledError(err) {
-		Log("'%v' error ignored (context cancelled)", err)
-		err = nil
+		options.Env = c.getEnvVars()
 	}
 
-	return string(byteOutput), err
+	created, err := docker.ContainerExecCreate(ctx, c.Name, options)
+	if err != nil {
+		return err
+	}
+	if detached {
+		return docker.ContainerExecStart(ctx, created.ID, containerTypes.ExecStartOptions{Detach: true})
+	}
+
+	stream, err := attachExec(ctx, docker, created.ID)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Once the connection is upgraded, cancelling the request no longer
+	// interrupts reads. Callers can explicitly cancel to finish collecting logs.
+	stop := context.AfterFunc(ctx, func() { stream.Close() })
+	_, err = stdcopy.StdCopy(stdout, stderr, stream)
+	if !stop() {
+		ctxErr := ctx.Err()
+		if ctxErr != context.Canceled {
+			return ctxErr
+		}
+		Log("'%v' error ignored (context cancelled)", ctxErr)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	status, err := docker.ContainerExecInspect(ctx, created.ID)
+	if err != nil {
+		return err
+	}
+	if status.ExitCode != 0 {
+		return containerExecExitError(status.ExitCode)
+	}
+	return nil
+}
+
+// Use the SDK's HTTP transport for the upgrade so cancellation can interrupt
+// the handshake. ContainerExecAttach only uses the context while dialing.
+func attachExec(ctx context.Context, docker *client.Client, id string) (io.ReadCloser, error) {
+	endpoint, err := client.ParseHostURL(docker.DaemonHost())
+	if err != nil {
+		return nil, err
+	}
+	if endpoint.Scheme == "unix" || endpoint.Scheme == "npipe" {
+		endpoint.Host = client.DummyHost
+	}
+	// The suite configures Docker with client.FromEnv, which enables TLS
+	// when DOCKER_CERT_PATH is set.
+	endpoint.Scheme = "http"
+	if os.Getenv(client.EnvOverrideCertPath) != "" {
+		endpoint.Scheme = "https"
+	}
+	if version := docker.ClientVersion(); version != "" {
+		endpoint.Path = path.Join(endpoint.Path, "v"+strings.TrimPrefix(version, "v"))
+	}
+	endpoint.Path = path.Join(endpoint.Path, "exec", id, "start")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader("{}"))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "tcp")
+
+	response, err := docker.HTTPClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		response.Body.Close()
+		return nil, fmt.Errorf("Docker exec attach returned %s", response.Status)
+	}
+	return response.Body, nil
 }
 
 func (c *Container) saveLogs() {
@@ -624,7 +673,7 @@ func (c *Container) saveLogs() {
 	// repeating the run and process in the file name only makes it harder to read
 	testLogFilePath := c.Suite.getLogDirPath() + "container-" + c.BaseName + ".log"
 
-	logs, err := c.log(0)
+	logs, err := c.log(c.ctx, 0)
 	if err != nil {
 		Log(err)
 		return
@@ -645,7 +694,7 @@ func (c *Container) saveLogs() {
 }
 
 // Returns logs from docker containers. Set 'maxLines' to 0 to output the full log.
-func (c *Container) log(maxLines int) (string, error) {
+func (c *Container) log(ctx context.Context, maxLines int) (string, error) {
 	var logOptions containerTypes.LogsOptions
 	if maxLines == 0 {
 		logOptions = containerTypes.LogsOptions{ShowStdout: true, ShowStderr: true, Details: true, Timestamps: true}
@@ -653,7 +702,7 @@ func (c *Container) log(maxLines int) (string, error) {
 		logOptions = containerTypes.LogsOptions{ShowStdout: true, ShowStderr: true, Details: true, Tail: strconv.Itoa(maxLines)}
 	}
 
-	out, err := c.Suite.Docker.ContainerLogs(c.ctx, c.ID, logOptions)
+	out, err := c.Suite.Docker.ContainerLogs(ctx, c.ID, logOptions)
 	if err != nil {
 		Log(err)
 		return "", err
@@ -708,17 +757,9 @@ func (c *Container) stop() error {
 func (c *Container) CreateConfigFromTemplate(targetConfigName string, templateName string, values any) {
 	template := template.Must(template.ParseFiles(templateName))
 
-	f, err := os.CreateTemp(LogDir, "hst-config")
-	AssertNil(err, err)
-	defer os.Remove(f.Name())
-
-	err = template.Execute(f, values)
-	AssertNil(err, err)
-
-	err = f.Close()
-	AssertNil(err, err)
-
-	AssertNil(c.copy(f.Name(), targetConfigName))
+	var config strings.Builder
+	AssertNil(template.Execute(&config, values))
+	AssertNil(c.CreateFile(targetConfigName, config.String()))
 }
 
 func init() {

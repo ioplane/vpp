@@ -163,6 +163,10 @@ typedef struct
   u8 is_expired;
   i8 rekey_retries;
 
+  /* N(USE_TRANSPORT_MODE) received in IKE_AUTH: in the request on the
+     responder, in the response on the initiator */
+  u8 use_transport_mode;
+
   f64 timestamp;
 } ikev2_child_sa_t;
 
@@ -176,6 +180,9 @@ typedef struct
 {
   u16 notify_type;
   u8 kex;
+  /* N(USE_TRANSPORT_MODE) received in CREATE_CHILD_SA: in the request on the
+     responder, in the response on the initiator */
+  u8 use_transport_mode;
   u8 protocol_id;
   u32 spi;
   u32 ispi;
@@ -226,6 +233,7 @@ typedef struct
   u32 lifetime_jitter;
   u32 handover;
   u16 ipsec_over_udp_port;
+  u32 anti_replay_window_size;
 
   u32 tun_itf;
   u8 udp_encap;
@@ -261,6 +269,7 @@ typedef struct
 {
   ikev2_state_t state;
   u8 unsupported_cp;
+  u8 delete_failed;
   u8 initial_contact;
   ip_address_t iaddr;
   ip_address_t raddr;
@@ -413,6 +422,9 @@ typedef struct
   /* pointer to find tunnel by ipip tunnel key function in ipip plugin */
   __typeof__ (ipip_tunnel_db_find_sw_if_index) *ipip_tunnel_db_find_sw_if_index_fn_ptr;
 
+  /* pointer to ipip interface check function in ipip plugin */
+  __typeof__ (ipip_sw_if_index_is_tunnel) *ipip_sw_if_index_is_tunnel_fn_ptr;
+
   /* flag indicating whether lazy init is done or not */
   int lazy_init_done;
 
@@ -492,6 +504,14 @@ ikev2_ts_t *ikev2_parse_ts_payload (ike_payload_header_t * ikep, u32 rlen);
 ikev2_delete_t *ikev2_parse_delete_payload (ike_payload_header_t * ikep,
 					    u32 rlen);
 ikev2_notify_t *ikev2_parse_notify_payload (ike_payload_header_t *ikep, u32 rlen);
+
+static_always_inline void
+ikev2_notify_free (ikev2_notify_t **n)
+{
+  if (*n)
+    vec_free (n[0]->data);
+  vec_free (*n);
+}
 u8 *ikev2_find_ike_notify_payload (ike_header_t * ike, u32 msg_type);
 void ikev2_disable_dpd (void);
 clib_error_t *ikev2_profile_natt_disable (u8 * name);

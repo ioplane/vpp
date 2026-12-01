@@ -8,8 +8,10 @@
 #include <vppinfra/clib.h>
 #include <vppinfra/error_bootstrap.h>
 #include <vppinfra/format.h>
+#include <vppinfra/styled_text.h>
 #include <vnet/vnet.h>
 #include <vnet/dev/types.h>
+#include <vnet/crypto/crypto.h>
 #include <vppinfra/args.h>
 
 #define VNET_DEV_DEVICE_ID_PREFIX_DELIMITER "/"
@@ -88,6 +90,7 @@ typedef struct vnet_dev vnet_dev_t;
 typedef struct vnet_dev_port vnet_dev_port_t;
 typedef struct vnet_dev_rx_queue vnet_dev_rx_queue_t;
 typedef struct vnet_dev_tx_queue vnet_dev_tx_queue_t;
+typedef struct vnet_dev_crypto_queue vnet_dev_crypto_queue_t;
 typedef struct vnet_dev_bus_registration vnet_dev_bus_registration_t;
 typedef struct vnet_dev_driver_registration vnet_dev_driver_registration_t;
 typedef struct vnet_dev_counter vnet_dev_counter_t;
@@ -128,6 +131,7 @@ typedef struct
   vnet_dev_rx_queue_op_no_rv_t *free;
   vnet_dev_rx_queue_op_no_rv_t *clear_counters;
   format_function_t *format_info;
+  styled_format_fn_t *styled_format_info; /* preferred over format_info */
 } vnet_dev_rx_queue_ops_t;
 
 typedef struct
@@ -138,6 +142,7 @@ typedef struct
   vnet_dev_tx_queue_op_no_rv_t *free;
   vnet_dev_tx_queue_op_no_rv_t *clear_counters;
   format_function_t *format_info;
+  styled_format_fn_t *styled_format_info; /* preferred over format_info */
 } vnet_dev_tx_queue_ops_t;
 
 typedef struct
@@ -205,6 +210,46 @@ typedef struct
   u8 *data;
 } vnet_dev_port_module_eeprom_req_t;
 
+#define VNET_DEV_RSS_MAX_FIELD_SETS 4
+
+/* rss hash fields a class can use: any non-empty combination of fields, or only
+ * the listed sets, and no_hash if the class can be set to no-hash. A class without
+ * fields and without no-hash can't be set. */
+typedef struct
+{
+  vnet_dev_rss_fields_t fields;
+  u8 any : 1;
+  u8 no_hash : 1;
+  u8 n_sets;
+  vnet_dev_rss_fields_t sets[VNET_DEV_RSS_MAX_FIELD_SETS];
+} vnet_dev_rss_class_caps_t;
+
+typedef struct
+{
+  vnet_dev_rss_class_caps_t classes[VNET_DEV_RSS_N_CLASSES];
+  u8 functions;
+} vnet_dev_rss_caps_t;
+
+/* class caps for any non-empty combination of fields f */
+#define VNET_DEV_RSS_CLASS_CAPS_ANY(f, nh)                                                         \
+  {                                                                                                \
+    .fields.as_u32 = (f),                                                                          \
+    .any = 1,                                                                                      \
+    .no_hash = (nh),                                                                               \
+  }
+/* class caps of devices which switch hashing per type on addresses or addresses and ports */
+#define VNET_DEV_RSS_CLASS_CAPS_TUPLES                                                             \
+  {                                                                                                \
+    .fields.as_u32 = VNET_DEV_RSS_FIELDS_4_TUPLE,                                                  \
+    .no_hash = 1,                                                                                  \
+    .n_sets = 2,                                                                                   \
+    .sets = {                                                                                      \
+      { .as_u32 = VNET_DEV_RSS_FIELDS_2_TUPLE },                                                   \
+      { .as_u32 = VNET_DEV_RSS_FIELDS_4_TUPLE },                                                   \
+    },                                                                                             \
+  }
+#define VNET_DEV_RSS_FUNCTION(f) (1 << VNET_DEV_RSS_FUNCTION_##f)
+
 typedef struct
 {
   vnet_dev_hw_addr_t hw_addr;
@@ -216,6 +261,7 @@ typedef struct
   vnet_dev_port_rx_offloads_t rx_offloads;
   vnet_dev_port_tx_offloads_t tx_offloads;
   u32 speed_caps;
+  vnet_dev_rss_caps_t rss_caps;
 } vnet_dev_port_attr_t;
 
 typedef enum
@@ -245,6 +291,7 @@ typedef struct
 
 typedef struct
 {
+  char *name; /* crypto enqueue nodes, appended to the engine name */
   struct _vlib_node_fn_registration *registrations;
   format_function_t *format_trace;
   vlib_error_desc_t *error_counters;
@@ -268,6 +315,8 @@ typedef struct
   vnet_dev_op_no_rv_t *free;
   u8 *(*probe) (vlib_main_t *, vnet_dev_probe_args_t *);
   format_function_t *format_info;
+  styled_format_fn_t *styled_format_info; /* preferred over format_info */
+  styled_format_fn_t *styled_format_capabilities;
 } vnet_dev_ops_t;
 
 typedef struct
@@ -286,7 +335,119 @@ typedef struct
   vnet_dev_port_op_with_ptr_t *get_module_eeprom;
   format_function_t *format_status;
   format_function_t *format_flow;
+  styled_format_fn_t *styled_format_status; /* preferred over format_status */
+  styled_format_fn_t *styled_format_flow;   /* preferred over format_flow */
+  styled_format_fn_t *styled_format_rss;
 } vnet_dev_port_ops_t;
+
+typedef vnet_dev_rv_t (vnet_dev_crypto_queue_op_t) (vlib_main_t *, vnet_dev_crypto_queue_t *);
+typedef void (vnet_dev_crypto_queue_op_no_rv_t) (vlib_main_t *, vnet_dev_crypto_queue_t *);
+
+typedef struct
+{
+  vnet_dev_crypto_queue_op_t *init;
+  vnet_dev_crypto_queue_op_no_rv_t *deinit;
+  vnet_dev_crypto_queue_op_t *start;
+  vnet_dev_crypto_queue_op_no_rv_t *stop;
+  format_function_t *format_queue_info;
+  styled_format_fn_t *styled_format_queue_info; /* preferred over format_queue_info */
+} vnet_dev_crypto_queue_ops_t;
+
+typedef void (vnet_dev_crypto_free_fn_t) (vlib_main_t *, void *);
+
+typedef struct
+{
+  vnet_dev_crypto_queue_t *queue;
+  u64 enq_req;
+} vnet_dev_crypto_queue_mark_t;
+
+typedef struct
+{
+  void *ptr;
+  vnet_dev_crypto_free_fn_t *free_fn;
+  vnet_dev_crypto_queue_mark_t *marks;
+} vnet_dev_crypto_deferred_free_t;
+
+typedef struct
+{
+  vnet_crypto_alg_t alg;
+  vnet_dev_node_t *enc_node;
+  vnet_dev_node_t *dec_node;
+} vnet_dev_crypto_alg_handlers_t;
+
+typedef struct
+{
+  char *name; /* <driver>-<queue group> */
+  vnet_crypto_engine_id_t id;
+  u8 index;
+  u32 driver_index;
+  u32 deq_node_index;
+  u8 multi_queue_per_thread : 1;
+  vnet_dev_crypto_alg_handlers_t *alg_handlers;
+  u32 enq_node_index[VNET_CRYPTO_N_ALGS][VNET_CRYPTO_OP_N_TYPES];
+  vnet_crypto_key_change_fn_t *key_change;
+  u16 key_data_sz;
+  clib_bitmap_t *algs;			    /* algorithms of the started queues */
+  vnet_dev_crypto_queue_t ***thread_queues; /* queues of each thread */
+  u64 *enq_no_queue;			    /* per thread, requests of threads without a queue */
+  vnet_dev_crypto_deferred_free_t *deferred_frees;
+} vnet_dev_crypto_engine_t;
+
+/* requested crypto queue configuration, 0 means driver default */
+typedef struct
+{
+  u16 size;
+  clib_bitmap_t *threads;
+} vnet_dev_crypto_queue_config_t;
+
+typedef struct
+{
+  u16 num_queues;
+  u16 queue_size;
+  vnet_dev_crypto_queue_config_t *queues;
+} vnet_dev_crypto_config_t;
+
+/* crypto queues of a driver with the same capabilities and limits */
+typedef struct
+{
+  u8 *name;			  /* NUL terminated */
+  u8 engine_index;		  /* CLIB_U8_MAX until a device using the group is attached */
+  vnet_dev_queue_config_t config; /* data size and size limits of the queues */
+  clib_bitmap_t *algs;		  /* algorithms the queues can do */
+  vnet_dev_crypto_queue_ops_t ops;
+
+  /* for creating the crypto engine */
+  char *engine_desc;
+  int engine_priority;
+  vnet_dev_crypto_alg_handlers_t *alg_handlers;
+  vnet_dev_node_t *deq_node;
+  vnet_crypto_key_change_fn_t *key_change;
+  u16 key_data_sz;
+  u8 multi_queue_per_thread : 1;
+} vnet_dev_crypto_queue_group_t;
+
+typedef struct
+{
+  char *engine_desc;
+  int engine_priority;
+  vnet_dev_crypto_alg_handlers_t *alg_handlers; /* vector, the queues can do these algorithms */
+  vnet_dev_node_t *deq_node;
+  vnet_crypto_key_change_fn_t *key_change;
+  u16 key_data_sz;
+  /* a thread may use more than one queue of the group */
+  u8 multi_queue_per_thread : 1;
+
+  vnet_dev_queue_config_t config;
+  vnet_dev_crypto_queue_ops_t ops;
+} vnet_dev_crypto_queue_group_add_args_t;
+
+typedef struct
+{
+  char *group;	      /* name of the queue group of the driver */
+  void *initial_data; /* copied into the queue private data */
+  u16 max_size;	      /* 0 = queue group limit */
+  u16 default_size;   /* 0 = queue group default */
+} vnet_dev_crypto_queue_add_args_t;
 
 typedef union
 {
@@ -397,6 +558,8 @@ typedef struct vnet_dev_port
   u8 initialized : 1;
   u8 started : 1;
   u8 link_up : 1;
+  u8 duplex_known : 1;
+  u8 full_duplex : 1;
   u8 promisc : 1;
   u8 rx_node_assigned : 1;
   vnet_dev_counter_main_t *counter_main;
@@ -423,6 +586,43 @@ typedef struct vnet_dev_port
   CLIB_CACHE_LINE_ALIGN_MARK (data0);
   u8 data[];
 } vnet_dev_port_t;
+
+#define foreach_vnet_dev_crypto_queue_counter                                                      \
+  _ (enq_req, "enqueued requests")                                                                 \
+  _ (enq_bytes, "enqueued bytes")                                                                  \
+  _ (enq_full, "queue full")                                                                       \
+  _ (enq_err, "enqueue errors")                                                                    \
+  _ (deq_req, "completed requests")                                                                \
+  _ (deq_err, "engine errors")                                                                     \
+  _ (deq_auth_fail, "auth failures")
+
+typedef struct vnet_dev_crypto_queue
+{
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
+  vnet_dev_t *dev;
+  clib_bitmap_t *assigned_threads;
+  vnet_dev_crypto_queue_group_t *group;
+  u16 index;
+  u16 size;
+  u16 max_size;
+  u16 default_size;
+  /* counters stay monotonic as enq_req and deq_req track requests in flight */
+  struct
+  {
+#define _(f, d) u64 f;
+    foreach_vnet_dev_crypto_queue_counter
+#undef _
+  } counters_at_clear;
+  CLIB_CACHE_LINE_ALIGN_MARK (runtime0);
+  u8 initialized : 1;
+  u8 started : 1;
+  u8 stopping : 1; /* takes no new requests, requests in flight are still dequeued */
+  u8 abort : 1;	   /* hardware is stopped, the dequeue node fails requests in flight */
+  u64 enq_req, enq_bytes, enq_full, enq_err;
+  u64 deq_req, deq_err, deq_auth_fail;
+  CLIB_ALIGN_MARK (private_data, 16);
+  u8 data[];
+} vnet_dev_crypto_queue_t;
 
 typedef struct
 {
@@ -453,6 +653,8 @@ typedef struct vnet_dev
   u8 bus_data[32] __clib_aligned (16);
   vnet_dev_ops_t ops;
   vnet_dev_port_t **ports;
+  vnet_dev_crypto_queue_t **crypto_queues;
+  vnet_dev_crypto_config_t crypto_config;
   vnet_dev_periodic_op_t *periodic_ops;
   u8 *description;
   clib_args_handle_t args;
@@ -477,12 +679,12 @@ typedef struct
 {
   vnet_dev_op_t *device_open;
   vnet_dev_op_no_rv_t *device_close;
-  vnet_dev_rv_t (*dma_mem_alloc_fn) (vlib_main_t *, vnet_dev_t *, u32, u32,
-				     void **);
-  void (*dma_mem_free_fn) (vlib_main_t *, vnet_dev_t *, void *);
+  vnet_dev_rv_t (*dma_mem_map_fn) (vlib_main_t *, vnet_dev_t *, void *);
   void *(*get_device_info) (vlib_main_t *, char *);
   void (*free_device_info) (vlib_main_t *, void *);
   format_function_t *format_device_info;
+  /* used instead of format_device_info when set, for styled output */
+  styled_format_fn_t *styled_format_device_info;
   format_function_t *format_device_addr;
 } vnet_dev_bus_ops_t;
 
@@ -520,6 +722,7 @@ struct vnet_dev_driver_registration
       vnet_dev_drv_op_no_rv_t *deinit;
     } ops;
     clib_arg_t *args;
+    u16 data_sz;
   } driver;
 };
 
@@ -533,13 +736,14 @@ typedef struct
 typedef struct vnet_dev_driver
 {
   u32 index;
-  void *dev_data;
+  void *data;
   vnet_dev_driver_registration_t *registration;
   char *description;
   u32 dev_class_index;
   vnet_dev_bus_index_t bus_index;
   vnet_dev_ops_t ops;
   clib_args_handle_t args;
+  vnet_dev_crypto_queue_group_t **crypto_queue_groups;
   u8 initialized;
 } vnet_dev_driver_t;
 
@@ -563,6 +767,8 @@ typedef struct
   u32 *free_process_node_indices;
   u32 *free_rx_node_indices;
   uword *device_index_by_id;
+  vnet_dev_crypto_engine_t **crypto_engines;
+  u8 *crypto_engine_index_by_id;
 
   /* startup config */
   u8 *startup_config;
@@ -624,10 +830,27 @@ typedef struct
 /* config.c */
 void vnet_dev_wait_for_startup_config_complete (vlib_main_t *);
 
+/* crypto.c */
+vnet_dev_op_t vnet_dev_crypto_init;
+vnet_dev_op_no_rv_t vnet_dev_crypto_deinit;
+__clib_export vnet_dev_rv_t vnet_dev_crypto_queue_group_add (
+  vlib_main_t *, vnet_dev_driver_t *, vnet_dev_crypto_queue_group_add_args_t *, char *, ...);
+__clib_export void vnet_dev_crypto_defer_free (vlib_main_t *, vnet_crypto_engine_id_t, void *,
+					       vnet_dev_crypto_free_fn_t *);
+__clib_export vnet_dev_rv_t vnet_dev_crypto_queue_add (vlib_main_t *, vnet_dev_t *,
+						       vnet_dev_crypto_queue_add_args_t *);
+format_function_t format_vnet_dev_crypto_queue_info;
+format_function_t format_vnet_dev_crypto_queue_counters;
+void vnet_dev_crypto_queue_clear_counters (vnet_dev_crypto_queue_t *cq);
+format_function_t format_vnet_dev_crypto_queue_group_info;
+unformat_function_t unformat_vnet_dev_crypto_config;
+void vnet_dev_crypto_config_copy (vnet_dev_crypto_config_t *, vnet_dev_crypto_config_t *);
+void vnet_dev_crypto_config_free (vnet_dev_crypto_config_t *);
+
 /* dev.c */
-vnet_dev_t *vnet_dev_alloc (vlib_main_t *, vnet_dev_device_id_t,
-			    vnet_dev_driver_t *);
+vnet_dev_t *vnet_dev_alloc (vlib_main_t *, vnet_dev_device_id_t, vnet_dev_driver_t *);
 vnet_dev_op_no_rv_t vnet_dev_free;
+vnet_dev_op_no_rv_t vnet_dev_discard;
 vnet_dev_op_t vnet_dev_init;
 vnet_dev_op_no_rv_t vnet_dev_deinit;
 vnet_dev_op_t vnet_dev_reset;
@@ -639,6 +862,12 @@ __clib_export vnet_dev_rv_t vnet_dev_dma_mem_alloc (vlib_main_t *, vnet_dev_t *,
 __clib_export void vnet_dev_dma_mem_free (vlib_main_t *, vnet_dev_t *, void *);
 vnet_dev_bus_t *vnet_dev_find_device_bus (vlib_main_t *, vnet_dev_device_id_t);
 void *vnet_dev_get_device_info (vlib_main_t *, vnet_dev_device_id_t);
+
+/* slab.c */
+__clib_export void *vnet_dev_dma_slab_alloc (vlib_main_t *, vnet_dev_t *, u32, u32);
+__clib_export void vnet_dev_dma_slab_free (vlib_main_t *, vnet_dev_t *, void *);
+__clib_export u64 vnet_dev_dma_slab_get_dma_addr (vlib_main_t *, vnet_dev_t *, void *);
+format_function_t format_vnet_dev_dma_slabs;
 
 /* error.c */
 clib_error_t *vnet_dev_port_err (vlib_main_t *, vnet_dev_port_t *,
@@ -705,6 +934,7 @@ vnet_dev_port_op_no_rv_t vnet_dev_port_free;
 vnet_dev_port_op_with_ptr_t vnet_dev_port_add_sec_if;
 vnet_dev_port_op_with_ptr_t vnet_dev_port_del_sec_if;
 
+__clib_export void vnet_dev_port_set_rx_node (vlib_main_t *, vnet_dev_port_t *, vnet_dev_node_t *);
 __clib_export void vnet_dev_port_add_counters (vlib_main_t *, vnet_dev_port_t *,
 					       vnet_dev_counter_t *, u16);
 vnet_dev_port_op_no_rv_t vnet_dev_port_free_counters;
@@ -757,8 +987,8 @@ vnet_dev_rv_t vnet_dev_process_call_port_op_no_rv (vlib_main_t *vm,
 vnet_dev_rv_t
 vnet_dev_process_call_port_op_with_ptr (vlib_main_t *, vnet_dev_port_t *,
 					vnet_dev_port_op_with_ptr_t *, void *);
-void vnet_dev_process_call_port_op_no_wait (vlib_main_t *, vnet_dev_port_t *,
-					    vnet_dev_port_op_no_rv_t *);
+__clib_export void vnet_dev_process_call_port_op_no_wait (vlib_main_t *, vnet_dev_port_t *,
+							  vnet_dev_port_op_no_rv_t *);
 vnet_dev_rv_t
 vnet_dev_process_port_cfg_change_req (vlib_main_t *, vnet_dev_port_t *,
 				      vnet_dev_port_cfg_change_req_t *);
@@ -783,18 +1013,32 @@ vnet_dev_rv_t vnet_dev_rt_exec_ops (vlib_main_t *, vnet_dev_t *,
 				    vnet_dev_rt_op_t *, u32);
 
 /* format.c */
+
 typedef struct
 {
   u8 counters : 1;
   u8 show_zero_counters : 1;
   u8 clear : 1;
+  u8 plain_text : 1;
   u8 debug : 3;
+  u8 rss : 1;
+  u8 capabilities : 1;
+  u8 arguments : 1;
+  u8 module : 1;
+  u8 info : 1;
+  u8 status : 1;
+  u8 queues : 1;
+  u16 width;
 } vnet_dev_format_args_t;
 
 __clib_export format_function_t format_vnet_dev_addr;
 format_function_t format_vnet_dev_flags;
 __clib_export format_function_t format_vnet_dev_hw_addr;
+__clib_export u8 *vnet_dev_format_in_process (u8 *, vnet_dev_t *, char *, ...);
+u8 *vnet_dev_styled_format_in_process (u8 *, vnet_dev_format_args_t *, vnet_dev_t *,
+				       styled_format_fn_t *, ...);
 format_function_t format_vnet_dev_info;
+format_function_t format_vnet_dev_value;
 format_function_t format_vnet_dev_interface_info;
 format_function_t format_vnet_dev_interface_name;
 __clib_export format_function_t format_vnet_dev_log;
@@ -814,6 +1058,26 @@ unformat_function_t unformat_vnet_dev_port_flags;
 unformat_function_t unformat_vnet_dev_rx_queue_assignment;
 unformat_function_t unformat_vnet_dev_rss_key;
 unformat_function_t unformat_vnet_dev_rss_lut;
+
+/* rss.c */
+/* not a field, the class goes back to the fields of its parent */
+#define VNET_DEV_RSS_FIELDS_INHERIT (1U << 31)
+__clib_export void vnet_dev_rss_config_merge (vnet_dev_rss_config_t *cfg,
+					      const vnet_dev_rss_config_t *req);
+void vnet_dev_rss_config_set_class (vnet_dev_rss_config_t *cfg, vnet_dev_rss_class_t class,
+				    u32 fields);
+vnet_dev_rv_t vnet_dev_rss_config_validate (vnet_dev_port_t *port, const vnet_dev_rss_config_t *req,
+					    u8 **errp);
+void vnet_dev_rss_config_set_defaults (vnet_dev_port_t *port);
+__clib_export int vnet_dev_rss_tuple_types (const vnet_dev_rss_config_t *cfg,
+					    vnet_dev_rss_tuple_types_t supported,
+					    vnet_dev_rss_tuple_types_t *types);
+__clib_export format_function_t format_vnet_dev_rss_class;
+__clib_export format_function_t format_vnet_dev_rss_fields;
+__clib_export format_function_t format_vnet_dev_rss_function;
+unformat_function_t unformat_vnet_dev_rss_class;
+unformat_function_t unformat_vnet_dev_rss_fields;
+unformat_function_t unformat_vnet_dev_rss_function;
 
 typedef struct
 {
@@ -895,5 +1159,6 @@ STATIC_ASSERT (sizeof (vnet_dev_tx_node_runtime_t) <=
   pool_foreach_pointer (q, p->tx_queues)
 
 #include <vnet/dev/dev_funcs.h>
+#include <vnet/dev/dev_crypto_funcs.h>
 
 #endif /* _VNET_DEV_H_ */

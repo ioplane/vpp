@@ -21,6 +21,12 @@ vnet_dev_from_data (void *p)
 }
 
 static_always_inline void *
+vnet_dev_get_driver_data (vnet_dev_driver_t *drv)
+{
+  return drv->data;
+}
+
+static_always_inline void *
 vnet_dev_get_port_data (vnet_dev_port_t *port)
 {
   return port->data;
@@ -461,6 +467,62 @@ vnet_dev_set_hw_addr_eth_mac (vnet_dev_hw_addr_t *addr, const u8 *eth_mac_addr)
   vnet_dev_hw_addr_t ha = {};
   clib_memcpy_fast (&ha.eth_mac, eth_mac_addr, sizeof (ha.eth_mac));
   *addr = ha;
+}
+
+static_always_inline int
+vnet_dev_queue_size_is_valid (u32 size, vnet_dev_queue_config_t *c)
+{
+  if (size < c->min_size || size > c->max_size)
+    return 0;
+  if (c->size_is_power_of_two && count_set_bits (size) != 1)
+    return 0;
+  if (c->multiplier && size % c->multiplier)
+    return 0;
+  return 1;
+}
+
+/* 1 if the device takes hash fields for any class */
+static_always_inline int
+vnet_dev_rss_caps_has_fields (const vnet_dev_rss_caps_t *caps)
+{
+  for (u32 i = 0; i < VNET_DEV_RSS_N_CLASSES; i++)
+    if (caps->classes[i].fields.as_u32)
+      return 1;
+  return 0;
+}
+
+static_always_inline vnet_dev_rss_class_t
+vnet_dev_rss_class_parent (vnet_dev_rss_class_t class)
+{
+  switch (class)
+    {
+#define _(n, s, p)                                                                                 \
+  case VNET_DEV_RSS_CLASS_##n:                                                                     \
+    return VNET_DEV_RSS_CLASS_##p;
+      foreach_vnet_dev_rss_class
+#undef _
+	default : return VNET_DEV_RSS_CLASS_DEFAULT;
+    }
+}
+
+/* fields used for the class, the ones of the closest parent which is set */
+static_always_inline vnet_dev_rss_fields_t
+vnet_dev_rss_class_fields (const vnet_dev_rss_config_t *c, vnet_dev_rss_class_t class)
+{
+  while (c->fields[class].is_set == 0 && class != VNET_DEV_RSS_CLASS_DEFAULT)
+    class = vnet_dev_rss_class_parent (class);
+  return c->fields[class];
+}
+
+static_always_inline int
+vnet_dev_rss_config_is_set (const vnet_dev_rss_config_t *c)
+{
+  if (c->set_key || c->set_lut || c->set_function || c->reset_classes)
+    return 1;
+  for (u32 i = 0; i < VNET_DEV_RSS_N_CLASSES; i++)
+    if (c->fields[i].is_set)
+      return 1;
+  return 0;
 }
 
 #endif /* _VNET_DEV_FUNCS_H_ */

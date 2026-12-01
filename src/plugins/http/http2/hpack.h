@@ -39,6 +39,7 @@ typedef struct
   u8 is_options;
   u8 *path;
   u32 path_len;
+  u32 query_offset; /**< Offset of '?' within :path, or path_len if absent. */
   u8 *headers;
   u8 *protocol;
   u32 protocol_len;
@@ -54,6 +55,7 @@ typedef struct
 typedef struct
 {
   http_status_code_t sc;
+  u8 send_content_length;
   u64 content_len;
   u8 *server_name;
   u32 server_name_len;
@@ -82,6 +84,13 @@ void hpack_dynamic_table_init (hpack_dynamic_table_t *table, u32 max_size);
  * @param table Dynamic table to free
  */
 void hpack_dynamic_table_free (hpack_dynamic_table_t *table);
+
+/** Decode a field block for its HPACK table updates and discard the fields. */
+http2_error_t hpack_discard_header_block (u8 *src, u32 src_len, hpack_dynamic_table_t *dt);
+
+/** Validate and discard a bounded trailer field block, preserving the dynamic table. */
+http2_error_t hpack_parse_trailers (u8 *src, u32 src_len, u8 *dst, u32 dst_len,
+				    hpack_dynamic_table_t *dynamic_table);
 
 u8 *format_hpack_dynamic_table (u8 *s, va_list *args);
 

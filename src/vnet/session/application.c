@@ -294,6 +294,16 @@ application_api_table_del (u32 api_client_index)
   hash_unset (app_main.app_by_api_client_index, api_client_index);
 }
 
+/* Removes the api client index's entry only if it maps to the app */
+static void
+application_api_table_del_app (application_t *app, u32 api_client_index)
+{
+  uword *p = hash_get (app_main.app_by_api_client_index, api_client_index);
+
+  if (p && p[0] == app->app_index)
+    hash_unset (app_main.app_by_api_client_index, api_client_index);
+}
+
 static void
 application_name_table_add (application_t * app)
 {
@@ -479,6 +489,9 @@ app_rx_mqs_epoll_add (application_t *app, app_rx_mq_elt_t *mqe)
   template.file_descriptor = fd;
   template.private_data = handle.as_u64;
   template.polling_thread_index = thread_index;
+  /* the eventfd belongs to the message queue and is closed by
+     svm_msg_q_cleanup (); the file registration must not close it too */
+  template.dont_close = 1;
   template.description =
     format (0, "app-%u-rx-mq-%u", app->app_index, thread_index);
   mqe->file_index = clib_file_add (&file_main, &template);
@@ -551,9 +564,14 @@ app_rx_mqs_alloc (application_t *app)
       app->rx_mqs[i].mq = fifo_segment_msg_q_alloc (eqs, i, cfg);
       if (svm_msg_q_alloc_eventfd (app->rx_mqs[i].mq))
 	{
+	  int j;
 	  clib_warning ("eventfd returned");
+	  /* unwind epoll regs and the mq vector before the segment is freed */
+	  for (j = 0; j < i; j++)
+	    app_rx_mqs_epoll_del (app, &app->rx_mqs[j]);
 	  fifo_segment_cleanup (eqs);
 	  ssvm_delete (&eqs->ssvm);
+	  vec_free (app->rx_mqs);
 	  return SESSION_E_EVENTFD_ALLOC;
 	}
       app_rx_mqs_epoll_add (app, &app->rx_mqs[i]);
@@ -650,13 +668,6 @@ application_verify_cfg (ssvm_segment_type_t st)
 	clib_warning ("memfd seg: vpp's event qs IN binary api svm region");
       return is_valid;
     }
-  else if (st == SSVM_SEGMENT_SHM)
-    {
-      is_valid = (session_main_get_wrk_mqs_segment () == 0);
-      if (!is_valid)
-	clib_warning ("shm seg: vpp's event qs NOT IN binary api svm region");
-      return is_valid;
-    }
   else
     return 1;
 }
@@ -669,7 +680,6 @@ application_alloc_and_init (app_init_args_t *a)
   application_t *app;
   u64 *opts;
 
-  app = application_alloc ();
   opts = a->options;
   /*
    * Make sure we support the requested configuration
@@ -696,6 +706,8 @@ application_alloc_and_init (app_init_args_t *a)
   /* Check that the obvious things are properly set up */
   application_verify_cb_fns (a->session_cb_vft);
 
+  /* allocated only after the checks above, so that they have nothing to undo */
+  app = application_alloc ();
   app->flags = opts[APP_OPTIONS_FLAGS];
   app->cb_fns = *a->session_cb_vft;
   app->ns_index = opts[APP_OPTIONS_NAMESPACE];
@@ -819,6 +831,25 @@ application_free (application_t * app)
   pool_put (app_main.app_pool, app);
 }
 
+/*
+ * Drops the app workers' api clients, as worker deletes do, or their sockets' later closes would
+ * detach apps that reuse the worker indices
+ */
+static void
+application_del_api_clients (application_t *app)
+{
+  app_worker_map_t *wrk_map;
+  app_worker_t *app_wrk;
+
+  pool_foreach (wrk_map, app->worker_maps)
+    {
+      app_wrk = app_worker_get (wrk_map->wrk_index);
+      application_api_table_del_app (app, app_wrk->api_client_index);
+      if (appns_sapi_enabled ())
+	sapi_socket_close_app_wrk (app_wrk);
+    }
+}
+
 static void
 application_detach_process (application_t * app, u32 api_client_index)
 {
@@ -829,6 +860,9 @@ application_detach_process (application_t * app, u32 api_client_index)
 
   if (api_client_index == ~0)
     {
+      /* Whole app goes, e.g., on force detach */
+      if (!application_is_builtin (app))
+	application_del_api_clients (app);
       application_free (app);
       return;
     }
@@ -852,33 +886,57 @@ application_detach_process (application_t * app, u32 api_client_index)
   args->app_index = app->app_index;
   args->api_client_index = api_client_index;
   vec_foreach (wrk_index, wrks)
-  {
-    app_wrk = app_worker_get (wrk_index[0]);
-    args->wrk_map_index = app_wrk->wrk_map_index;
-    args->is_add = 0;
-    vnet_app_worker_add_del (args);
-  }
+    {
+      app_wrk = app_worker_get (wrk_index[0]);
+      args->wrk_map_index = app_wrk->wrk_map_index;
+      args->is_add = 0;
+      vnet_app_worker_add_del (args);
+    }
   vec_free (wrks);
+}
+
+typedef struct app_force_detach_args_
+{
+  u32 app_index;
+  u32 api_client_index; /**< first worker's, to tell if the app index was reused */
+} app_force_detach_args_t;
+
+static void
+application_force_detach_rpc (void *arg)
+{
+  app_force_detach_args_t *a = arg;
+  vnet_app_detach_args_t args = { .app_index = a->app_index, .api_client_index = ~0 };
+  app_worker_t *app_wrk;
+  application_t *app;
+
+  /* App may be gone, and its index reused, before the rpc runs */
+  if (!(app = application_get_if_valid (a->app_index)))
+    return;
+  app_wrk = application_get_default_worker (app);
+  if (!app_wrk || app_wrk->api_client_index != a->api_client_index)
+    return;
+
+  /* Tears down the whole app */
+  vnet_application_detach (&args);
 }
 
 void
 application_force_detach (application_t *app)
 {
+  app_force_detach_args_t args = { .app_index = app->app_index, .api_client_index = ~0 };
+  app_worker_t *app_wrk;
+
   if (application_is_builtin (app))
-  {
-    clib_warning ("Cannot detach builtin app %v index %u", app->name, app->app_index);
-    return;
-  }
-  if (!vlib_thread_is_main_w_barrier ())
-  {
-    vnet_app_detach_args_t _args = { 0 }, *args = &_args;
-    args->app_index = app->app_index;
-    vlib_rpc_call_main_thread (vnet_application_detach, (u8 *) &args, sizeof (args));
-  }
-  else
-  {
-    application_detach_process (app, ~0);
-  }
+    {
+      clib_warning ("Cannot detach builtin app %v index %u", app->name, app->app_index);
+      return;
+    }
+
+  if ((app_wrk = application_get_default_worker (app)))
+    args.api_client_index = app_wrk->api_client_index;
+
+  /* Postpone the detach even on main, so callers, e.g., event flushes, can still use the app */
+  vlib_force_rpc_call_main_thread (application_force_detach_rpc, (u8 *) &args, sizeof (args));
 }
 
 void
@@ -1000,6 +1058,7 @@ application_alloc_worker_and_init (application_t * app, app_worker_t ** wrk)
    */
   sm = segment_manager_alloc ();
   sm->app_wrk_index = app_wrk->wrk_index;
+  sm->app_index = app->app_index;
   /* Link the segment manager to the worker before init so a failed
      init_first is fully rolled back by app_worker_free () below. */
   app_wrk->connects_seg_manager = segment_manager_index (sm);
@@ -1342,6 +1401,9 @@ vnet_connect (vnet_connect_args_t *a)
   app_worker_t *client_wrk;
   application_t *client;
 
+  if (CLIB_DEBUG > 0 && !session_vlib_thread_is_cl_thread ())
+    clib_warning ("connect on thread %u, connects run on thread %u: use vnet_connect2",
+		  vlib_get_thread_index (), transport_cl_thread ());
   ASSERT (session_vlib_thread_is_cl_thread ());
 
   if (session_endpoint_is_zero (&a->sep))
@@ -1853,8 +1915,6 @@ app_segment_type_str (ssvm_segment_type_t segment_type)
 {
   switch (segment_type)
     {
-    case SSVM_SEGMENT_SHM:
-      return "shm";
     case SSVM_SEGMENT_MEMFD:
       return "memfd";
     case SSVM_SEGMENT_PRIVATE:
@@ -1929,7 +1989,7 @@ application_format_listeners (vlib_main_t *vm, application_t *req_app,
 
   if (req_app)
     {
-      vlib_cli_output (vm, "%U", format_app_listeners, 0, verbose);
+      vlib_cli_output (vm, "%U", format_app_listeners, NULL, verbose);
       vlib_cli_output (vm, "%U", format_app_listeners, req_app, verbose);
       return;
     }
@@ -1940,7 +2000,7 @@ application_format_listeners (vlib_main_t *vm, application_t *req_app,
       return;
     }
 
-  vlib_cli_output (vm, "%U", format_app_listeners, 0, verbose);
+  vlib_cli_output (vm, "%U", format_app_listeners, NULL, verbose);
   pool_foreach (app, app_main.app_pool)  {
       vlib_cli_output (vm, "%U", format_app_listeners, app, verbose);
   }
@@ -2092,7 +2152,7 @@ show_app_command_fn (vlib_main_t * vm, unformat_input_t * input,
   /* Print app related info */
   if (!do_server && !do_client)
     {
-      vlib_cli_output (vm, "%U", format_application, 0, 0);
+      vlib_cli_output (vm, "%U", format_application, NULL, 0);
       pool_foreach (app, app_main.app_pool)  {
 	  is_ta = app->flags & APP_OPTIONS_FLAGS_IS_TRANSPORT_APP;
 	  if ((!do_transports && !is_ta) || (do_transports && is_ta))

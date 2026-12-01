@@ -110,7 +110,8 @@ quic_quicly_notify_app_connected (quic_ctx_t *ctx, session_error_t err)
   app_worker_t *app_wrk;
 
   app_wrk = app_worker_get_if_valid (ctx->parent_app_wrk_id);
-  if (!app_wrk)
+  /* App might have detached while the handshake was in progress */
+  if (!app_wrk || (ctx->flags & QUIC_F_NO_APP_SESSION))
     {
       ctx->flags |= QUIC_F_NO_APP_SESSION;
       return -1;
@@ -235,7 +236,7 @@ quic_quicly_reschedule_ctx (quic_ctx_t *ctx)
   ASSERT (!quic_ctx_is_stream (ctx));
   int64_t next_timeout = quicly_get_first_timeout (ctx->conn);
   quic_mvt.conn_tx_timer_update (quic_wrk_ctx_get (quic_quicly_main.qm, ctx->c_thread_index), ctx,
-				 next_timeout);
+				 next_timeout, 0);
 }
 
 static_always_inline void
@@ -253,7 +254,7 @@ quic_quicly_set_udp_tx_evt (session_t *udp_session)
 }
 
 static void
-quic_quicly_send_packets (quic_ctx_t *ctx)
+quic_quicly_send_packets (quic_ctx_t *ctx, u8 from_conn_tx)
 {
   quic_quicly_main_t *qqm = &quic_quicly_main;
   struct iovec *packets = qqm->tx_packets[ctx->c_thread_index];
@@ -264,6 +265,7 @@ quic_quicly_send_packets (quic_ctx_t *ctx)
   quicly_address_t quicly_rmt_ip, quicly_lcl_ip;
   u8 *buf = qqm->tx_bufs[ctx->c_thread_index];
   session_dgram_hdr_t hdr;
+  int64_t next_timeout;
   int ret;
 
   ASSERT (vec_len (buf) >= (QUIC_QUICLY_SEND_PACKET_VEC_SIZE * QUIC_MAX_PACKET_SIZE));
@@ -292,7 +294,7 @@ quic_quicly_send_packets (quic_ctx_t *ctx)
 				 max_packets * (QUIC_MAX_PACKET_SIZE + SESSION_CONN_HDR_LEN)))
     {
       quic_worker_ctx_t *wc = quic_wrk_ctx_get (quic_quicly_main.qm, ctx->c_thread_index);
-      quic_mvt.conn_tx_timer_update (wc, ctx, wc->time_now + 1);
+      quic_mvt.conn_tx_timer_update (wc, ctx, wc->time_now + 1, from_conn_tx);
       return;
     }
 
@@ -305,8 +307,8 @@ quic_quicly_send_packets (quic_ctx_t *ctx)
       goto conn_close;
     }
 
-  QUIC_DBG (3, "num_packets %u, packets %p, buf %p, buf_size %u", num_packets, packets, buf,
-	    sizeof (buf));
+  QUIC_DBG (3, "num_packets %wu, packets %p, buf %p, buf_size %u", (uword) num_packets,
+	    (void *) packets, (void *) buf, vec_len (buf));
 
   if (PREDICT_FALSE (!num_packets))
     goto reschedule;
@@ -329,7 +331,9 @@ quic_quicly_send_packets (quic_ctx_t *ctx)
 	    svm_fifo_max_dequeue (udp_session->rx_fifo));
 
 reschedule:
-  quic_quicly_reschedule_ctx (ctx);
+  next_timeout = quicly_get_first_timeout (ctx->conn);
+  quic_mvt.conn_tx_timer_update (quic_wrk_ctx_get (quic_quicly_main.qm, ctx->c_thread_index), ctx,
+				 next_timeout, from_conn_tx);
 
   return;
 
@@ -346,7 +350,7 @@ quic_quicly_tx_timer_expired (u32 conn_index, clib_thread_index_t thread_index)
 
   ctx = quic_quicly_get_quic_ctx (conn_index, thread_index);
   ctx->timers[QUIC_TIMER_TX] = QUIC_TIMER_HANDLE_INVALID;
-  quic_quicly_send_packets (ctx);
+  quic_quicly_send_packets (ctx, 0);
 }
 
 static_always_inline session_t *
@@ -382,32 +386,60 @@ quic_quicly_stream_shutdown_tx (quic_ctx_t *ctx, session_t *stream_session)
 }
 
 static void
+quic_quicly_stream_cleanup (transport_connection_t *tc)
+{
+  quic_ctx_t *sctx = quic_quicly_get_quic_ctx (tc->c_index, tc->thread_index);
+
+  quic_ctx_free (quic_quicly_main.qm, sctx);
+}
+
+static void
+quic_quicly_stream_delete (quic_ctx_t *ctx)
+{
+  /* close/reset confirmation can arrive while cleanup is already queued */
+  if (ctx->flags & QUIC_F_STREAM_DELETING)
+    return;
+
+  session_transport_closed_notify (&ctx->connection);
+  if (session_get (ctx->c_s_index, ctx->c_thread_index)->session_state ==
+      SESSION_STATE_TRANSPORT_DELETED)
+    quic_ctx_free (quic_quicly_main.qm, ctx);
+  else
+    {
+      ctx->flags |= QUIC_F_STREAM_DELETING;
+      session_transport_delete_request (&ctx->connection, quic_quicly_stream_cleanup);
+    }
+}
+
+static void
 quic_quicly_on_stream_destroy (quicly_stream_t *stream, quicly_error_t err)
 {
   quic_stream_data_t *stream_data = (quic_stream_data_t *) stream->data;
   quic_quicly_get_worker_stats (stream_data->thread_index)->n_streams--;
   quic_ctx_t *sctx =
     quic_quicly_get_quic_ctx (stream_data->ctx_id, stream_data->thread_index);
+  app_worker_t *app_wrk =
+    app_worker_get_if_valid (session_get (sctx->c_s_index, sctx->c_thread_index)->app_wrk_index);
 
   QUIC_DBG (2,
 	    "DESTROYED_STREAM: stream_session handle 0x%lx, sctx_index %u, "
 	    "thread %u, flags 0x%x, err %U",
 	    session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)), sctx->c_c_index,
-	    sctx->c_thread_index, quic_quicly_format_err, err);
+	    sctx->c_thread_index, sctx->flags, quic_quicly_format_err, err);
 
   sctx->flags |= QUIC_F_STREAM_TX_CLOSED;
   sctx->stream = 0;
   sctx->udp_session_handle = SESSION_INVALID_HANDLE;
 
-  /* free stream only when app already closed, otherwise it might has unread
-   * data, or if we have unsend data (we receive stop sending) */
+  /* A peer reset after receive FIN must still report full closure and release
+   * the transport. A half-closed sender can retain unacknowledged TX bytes after
+   * STOP_SENDING; preserve its receive side until the app acknowledges full close. */
   if ((sctx->flags & QUIC_F_APP_CLOSED) ||
-      svm_fifo_max_dequeue_cons (get_stream_session_and_ctx_from_stream (stream, &sctx)->tx_fifo))
-    {
-      session_transport_closed_notify (&sctx->connection);
-      session_transport_delete_notify (&sctx->connection);
-      quic_ctx_free (quic_quicly_main.qm, sctx);
-    }
+      ((sctx->c_flags & TRANSPORT_CONNECTION_F_ERROR) &&
+       (!app_wrk || app_worker_application_is_builtin (app_wrk))) ||
+      (!(sctx->flags & QUIC_F_APP_CLOSED_TX) &&
+       svm_fifo_max_dequeue_cons (get_stream_session_and_ctx_from_stream (stream, &sctx)->tx_fifo)))
+    quic_quicly_stream_delete (sctx);
   else
     session_transport_closing_notify (&sctx->connection);
 
@@ -485,7 +517,7 @@ quic_quicly_fifo_egress_emit (quicly_stream_t *stream, size_t off, void *dst,
   stream_session = get_stream_session_and_ctx_from_stream (stream, &ctx);
   f = stream_session->tx_fifo;
 
-  QUIC_DBG (3, "Emitting %u, offset %u", *len, off);
+  QUIC_DBG (3, "Emitting %wu, offset %wu", (uword) *len, (uword) off);
 
   deq_max = svm_fifo_max_dequeue_cons (f);
   ASSERT (off <= deq_max);
@@ -522,9 +554,12 @@ quic_quicly_on_stop_sending (quicly_stream_t *stream, quicly_error_t quicly_erro
 	    session_handle (session_get (sctx->c_s_index, sctx->c_thread_index)), sctx->c_c_index,
 	    sctx->c_thread_index, sctx->flags, quic_quicly_format_err, quicly_error);
 
-  if (!(sctx->flags & QUIC_F_APP_CLOSED))
+  /* The application has already ended TX, but can still be awaiting RX. A peer
+   * cancelling that send side must not turn its response into a stream reset. */
+  if (!(sctx->flags & (QUIC_F_APP_CLOSED | QUIC_F_APP_CLOSED_TX)))
     {
       sctx->app_err_code = QUICLY_ERROR_GET_ERROR_CODE (quicly_error);
+      sctx->c_flags |= TRANSPORT_CONNECTION_F_ERROR;
       session_transport_reset_notify (&sctx->connection);
     }
 }
@@ -590,17 +625,18 @@ quic_quicly_on_receive (quicly_stream_t *stream, size_t off, const void *src,
     goto check_eos;
 
   max_enq = svm_fifo_max_enqueue_prod (f);
-  QUIC_DBG (3, "Enqueuing %u at off %u in %u space", len, off, max_enq);
+  QUIC_DBG (3, "Enqueuing %wu at off %wu in %u space", (uword) len, (uword) off, max_enq);
   /* handle overlapping data */
   if (off < stream_data->app_rx_data_len)
     {
       QUIC_DBG (3,
-		"Session [idx %u, app_wrk %u, thread %u, rx-fifo 0x%llx]: "
-		"DUPLICATE PACKET (max_enq %u, len %u, "
-		"app_rx_data_len %u, off %u, ToBeNQ %u)",
+		"Session [idx %u, app_wrk %u, thread %u, rx-fifo %p]: "
+		"DUPLICATE PACKET (max_enq %u, len %wu, "
+		"app_rx_data_len %u, off %wu, ToBeNQ %wu)",
 		stream_session->session_index, stream_session->app_wrk_index,
-		stream_session->thread_index, f, max_enq, len, stream_data->app_rx_data_len, off,
-		off - stream_data->app_rx_data_len + len);
+		stream_session->thread_index, (void *) f, max_enq, (uword) len,
+		stream_data->app_rx_data_len, (uword) off,
+		(uword) (len - clib_min (len, stream_data->app_rx_data_len - off)));
       /* do we already have exactly same piece of the data? */
       if ((off + len) <= stream_data->app_rx_data_len)
 	return;
@@ -610,13 +646,13 @@ quic_quicly_on_receive (quicly_stream_t *stream, size_t off, const void *src,
     }
   if (PREDICT_FALSE ((off - stream_data->app_rx_data_len + len) > max_enq))
     {
-      QUIC_ERR ("Session [idx %u, app_wrk %u, thread %u, rx-fifo 0x%llx]: "
-		"RX FIFO IS FULL (max_enq %u, len %u, "
-		"app_rx_data_len %u, off %u, ToBeNQ %u)",
+      QUIC_ERR ("Session [idx %u, app_wrk %u, thread %u, rx-fifo %p]: "
+		"RX FIFO IS FULL (max_enq %u, len %wu, "
+		"app_rx_data_len %u, off %wu, ToBeNQ %wu)",
 		stream_session->session_index, stream_session->app_wrk_index,
-		stream_session->thread_index, f, max_enq, len,
-		stream_data->app_rx_data_len, off,
-		off - stream_data->app_rx_data_len + len);
+		stream_session->thread_index, (void *) f, max_enq, (uword) len,
+		stream_data->app_rx_data_len, (uword) off,
+		(uword) (off - stream_data->app_rx_data_len + len));
       return; /* This shouldn't happen */
     }
 
@@ -634,10 +670,10 @@ quic_quicly_on_receive (quicly_stream_t *stream, size_t off, const void *src,
 	  return;
 	}
       QUIC_DBG (3,
-		"Session [idx %u, app_wrk %u, ti %u, rx-fifo 0x%llx]: "
-		"Enqueuing %u (rlen %u) at off %u in %u space, ",
+		"Session [idx %u, app_wrk %u, ti %u, rx-fifo %p]: "
+		"Enqueuing %wu (rlen %u) at off %wu in %u space, ",
 		stream_session->session_index, stream_session->app_wrk_index,
-		stream_session->thread_index, f, len, rlen, off, max_enq);
+		stream_session->thread_index, (void *) f, (uword) len, rlen, (uword) off, max_enq);
       stream_data->app_rx_data_len += rlen;
       ASSERT (rlen >= len);
       ASSERT (stream_data->app_rx_data_len ==
@@ -674,9 +710,9 @@ quic_quicly_on_receive (quicly_stream_t *stream, size_t off, const void *src,
     svm_fifo_add_want_deq_ntf (f, SVM_FIFO_WANT_DEQ_NOTIF);
 
 check_eos:
-  /* send half-close notification to app */
-  if (!(sctx->flags & QUIC_F_APP_CLOSED_TX) &&
-      quicly_recvstate_transfer_complete (&stream->recvstate))
+  /* RX completion is independent of TX shutdown and pending TX acknowledgments.
+   * Notify while unread data is still available. */
+  if (quicly_recvstate_transfer_complete (&stream->recvstate))
     {
       QUIC_DBG (2,
 		"stream half-close: rcv side closed, stream_session handle 0x%lx, ctx_index "
@@ -704,6 +740,7 @@ quic_quicly_on_receive_reset (quicly_stream_t *stream, quicly_error_t quicly_err
   if (!(sctx->flags & (QUIC_F_APP_CLOSED | QUIC_F_APP_CLOSED_RX)))
     {
       sctx->app_err_code = QUICLY_ERROR_GET_ERROR_CODE (quicly_error);
+      sctx->c_flags |= TRANSPORT_CONNECTION_F_ERROR;
       session_transport_reset_notify (&sctx->connection);
     }
 }
@@ -884,7 +921,9 @@ quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
   sctx->c_s_index = stream_session->session_index;
   sctx->stream = stream;
   sctx->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
-  sctx->flags |= QUIC_F_IS_STREAM;
+  /* Start TX-drained so RX consumption can schedule receive-window updates
+   * before the first application write. */
+  sctx->flags |= QUIC_F_IS_STREAM | QUIC_F_STREAM_TX_DRAINED;
   sctx->crypto_context_index = qctx->crypto_context_index;
   sctx->udp_session_handle = qctx->udp_session_handle;
 
@@ -909,7 +948,19 @@ quic_quicly_on_stream_open (quicly_stream_open_t *self, quicly_stream_t *stream)
   if ((rv = app_worker_init_connected (app_wrk, stream_session)))
     {
       QUIC_ERR ("failed to allocate fifos");
-      return -1; /* close connection */
+      /* App never saw the stream, so release it and reject it. Failing the
+       * open would leave quicly's stream counts inconsistent */
+      session_free (stream_session);
+      quic_ctx_free (quic_quicly_main.qm, sctx);
+      clib_mem_free (stream->data);
+      stream->data = 0;
+      stream->callbacks = &quicly_stream_noop_callbacks;
+      quic_quicly_get_worker_stats (thread_index)->n_streams--;
+      if (quicly_stream_has_receive_side (quicly_is_client (stream->conn), stream->stream_id))
+	quicly_request_stop (stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0));
+      if (quicly_stream_has_send_side (quicly_is_client (stream->conn), stream->stream_id))
+	quicly_reset_stream (stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0));
+      return 0;
     }
   svm_fifo_add_want_deq_ntf (stream_session->rx_fifo,
 			     SVM_FIFO_WANT_DEQ_NOTIF_IF_FULL |
@@ -1142,12 +1193,11 @@ quic_quicly_on_app_closed (u32 ctx_index, clib_thread_index_t thread_index)
       return;
     }
   ctx->flags |= QUIC_F_APP_CLOSED;
-  session_t *stream_session =
-    session_get (ctx->c_s_index, ctx->c_thread_index);
-  QUIC_DBG (2, "App closing session 0x%lx ctx_index %u",
-	    session_handle (stream_session), ctx->c_c_index);
+  /* Connections closed before their handshake completes have no session */
+  QUIC_DBG (2, "App closing ctx_index %u", ctx->c_c_index);
   if (quic_ctx_is_stream (ctx))
     {
+      session_t *stream_session = session_get (ctx->c_s_index, ctx->c_thread_index);
       if (!ctx->stream)
 	{
 	  QUIC_DBG (
@@ -1156,9 +1206,7 @@ quic_quicly_on_app_closed (u32 ctx_index, clib_thread_index_t thread_index)
 	    "thread_index %u",
 	    session_handle (session_get (ctx->c_s_index, ctx->c_thread_index)), ctx->c_c_index,
 	    ctx->c_thread_index);
-	  session_transport_closed_notify (&ctx->connection);
-	  session_transport_delete_notify (&ctx->connection);
-	  quic_ctx_free (quic_quicly_main.qm, ctx);
+	  quic_quicly_stream_delete (ctx);
 	  return;
 	}
       quicly_stream_t *stream = ctx->stream;
@@ -1299,9 +1347,7 @@ quic_quicly_on_app_reset (u32 ctx_index, clib_thread_index_t thread_index)
   /* stream might get destroyed by quicly meanwhile */
   if (!ctx->stream)
     {
-      session_transport_closed_notify (&ctx->connection);
-      session_transport_delete_notify (&ctx->connection);
-      quic_ctx_free (quic_quicly_main.qm, ctx);
+      quic_quicly_stream_delete (ctx);
       return;
     }
   stream = ctx->stream;
@@ -1544,8 +1590,8 @@ quic_quicly_format_stream_stats (u8 *s, va_list *args)
   else
     {
       stream_data = (quic_stream_data_t *) stream->data;
-      s = format (s, " snd-wnd %lu rcv-wnd %lu app_rx_data_len %u app_tx_data_len %u\n",
-		  stream->_send_aux.max_stream_data, stream->_recv_aux.window,
+      s = format (s, " snd-wnd %llu rcv-wnd %u app_rx_data_len %u app_tx_data_len %u\n",
+		  (unsigned long long) stream->_send_aux.max_stream_data, stream->_recv_aux.window,
 		  stream_data->app_rx_data_len, stream_data->app_tx_data_len);
       int is_client = quicly_is_client (stream->conn);
       if (quicly_stream_has_receive_side (is_client, stream->stream_id))
@@ -1653,9 +1699,8 @@ quic_quicly_format_connection_stats (u8 *s, va_list *args)
 
   quicly_get_stats (ctx->conn, &quicly_stats);
 
-  s = format (s, " rtt: min %lu smoothed %lu var %lu last %lu\n",
-	      quicly_stats.rtt.minimum, quicly_stats.rtt.smoothed,
-	      quicly_stats.rtt.variance, quicly_stats.rtt.latest);
+  s = format (s, " rtt: min %u smoothed %u var %u last %u\n", quicly_stats.rtt.minimum,
+	      quicly_stats.rtt.smoothed, quicly_stats.rtt.variance, quicly_stats.rtt.latest);
   s =
     format (s, " rx: pkt %lu initial %lu zero-rtt %lu handshake %lu ack %lu\n",
 	    quicly_stats.num_packets.received,
@@ -1676,9 +1721,10 @@ quic_quicly_format_connection_stats (u8 *s, va_list *args)
   s = format (s, " cc-algo %s cwnd %u ssthresh: %u recovery_end %lu\n",
 	      quicly_stats.cc.type->name, quicly_stats.cc.cwnd,
 	      quicly_stats.cc.ssthresh, quicly_stats.cc.recovery_end);
-  s = format (s, " cwnd-init %u cwnd-min %u cwnd-max %u\n",
-	      quicly_stats.cc.cwnd_initial, quicly_stats.cc.cwnd_minimum,
-	      quicly_stats.cc.cwnd_maximum);
+  u32 cwnd_max = clib_max (quicly_stats.cc.cwnd_maximum, quicly_stats.jumpstart.cwnd);
+  s = format (s, " cwnd-init %u cwnd-min %u cwnd-max %u jumpstart-cwnd %u\n",
+	      quicly_stats.cc.cwnd_initial, quicly_stats.cc.cwnd_minimum, cwnd_max,
+	      quicly_stats.jumpstart.cwnd);
   s = format (s, " delivery-rate: latest %lu smoothed %lu stdev %lu\n",
 	      quicly_stats.delivery_rate.latest, quicly_stats.delivery_rate.smoothed,
 	      quicly_stats.delivery_rate.stdev);
@@ -1763,10 +1809,13 @@ quic_quicly_connect_stream (void *quic_conn, void **quic_stream,
   quicly_stream_t *quicly_stream;
   quicly_error_t rv;
 
+  if (quicly_get_state (conn) >= QUICLY_STATE_CLOSING)
+    return SESSION_E_NOSESSION;
+
   rv = quicly_open_stream (conn, (quicly_stream_t **) quic_stream, is_unidir);
   if (rv)
     {
-      QUIC_DBG (2, "quicly_open_stream() failed with %d", rv);
+      QUIC_DBG (2, "quicly_open_stream() failed with %U", quic_quicly_format_err, rv);
       /* TODO: Define appropriate QUIC return values for QUIC VFT's!
        */
       if (rv == QUICLY_TRANSPORT_ERROR_STREAM_LIMIT)
@@ -1777,8 +1826,8 @@ quic_quicly_connect_stream (void *quic_conn, void **quic_stream,
   quicly_stream = *(quicly_stream_t **) quic_stream;
   *quic_stream_data = (quic_stream_data_t *) quicly_stream->data;
 
-  QUIC_DBG (2, "Opened quicly_stream %d, creating session",
-	    quicly_stream->stream_id);
+  QUIC_DBG (2, "Opened quicly_stream %lld, creating session",
+	    (unsigned long long) quicly_stream->stream_id);
   return 0;
 }
 
@@ -1971,7 +2020,7 @@ send:
   if (PREDICT_TRUE (ctx->conn != NULL))
     {
       if (quicly_get_first_timeout (ctx->conn) <= wc->time_now)
-	quic_quicly_send_packets (ctx);
+	quic_quicly_send_packets (ctx, 0);
       else
 	quic_quicly_reschedule_ctx (ctx);
     }
@@ -2031,6 +2080,20 @@ quic_quicly_ctx_attribute (quic_ctx_t *ctx, u8 is_get, transport_endpt_attr_t *a
 	    return 0;
 	  }
 	return -1;
+      }
+    case TRANSPORT_ENDPT_ATTR_TLS_SERVER_NAME:
+      {
+	const char *server_name;
+
+	attr->tls_server_name = 0;
+	if (quic_ctx_is_stream (ctx))
+	  ctx = quic_quicly_get_quic_ctx (ctx->quic_connection_ctx_id, ctx->c_thread_index);
+	if (!ctx->conn)
+	  return -1;
+	server_name = ptls_get_server_name (quicly_get_tls (ctx->conn));
+	if (server_name)
+	  attr->tls_server_name = format (0, "%s", server_name);
+	return 0;
       }
     case TRANSPORT_ENDPT_ATTR_TLS_PROFILE_INFO:
       {
@@ -2095,6 +2158,7 @@ quic_quicly_engine_show_stats (vlib_main_t *vm)
 
 const static quic_engine_vft_t quic_quicly_engine_vft = {
   .engine_init = quic_quicly_engine_init,
+  .set_initial_cwnd_packets = quic_quicly_set_initial_cwnd_packets,
   .crypto_context_acquire_listen = quic_quicly_crypto_context_acquire_listen,
   .crypto_context_acquire_accept = quic_quicly_crypto_context_acquire_accept,
   .crypto_context_acquire_connect = quic_quicly_crypto_context_acquire_connect,

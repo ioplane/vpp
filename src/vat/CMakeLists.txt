@@ -25,8 +25,8 @@ add_vpp_library(vatplugin
 add_vpp_tool(vpp_api_test ENABLE_EXPORTS
   SOURCES
   api_format.c
+  api_msg.c
   main.c
-  plugin.c
   json_format.c
   types.c
   ip_types_api.c
@@ -36,7 +36,7 @@ add_vpp_tool(vpp_api_test ENABLE_EXPORTS
   DEPENDS api_headers
 
   LINK_LIBRARIES
-  vlibmemoryclient
+  vlibapi
   svm
   vatplugin
   vppinfra
@@ -66,5 +66,5 @@ install(
 ##############################################################################
 add_vpp_tool(vpp_restart
   SOURCES restart.c
-  LINK_LIBRARIES svm svmdb vppinfra Threads::Threads rt
+  LINK_LIBRARIES vppinfra Threads::Threads rt
 )

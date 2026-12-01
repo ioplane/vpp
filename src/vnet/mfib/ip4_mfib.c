@@ -97,6 +97,7 @@ ip4_mfib_table_destroy (ip4_mfib_t *mfib)
 {
     mfib_table_t *mfib_table = (mfib_table_t*)mfib;
     int ii;
+    u32 *srci;
 
     /*
      * remove all the specials we added when the table was created.
@@ -118,6 +119,12 @@ ip4_mfib_table_destroy (ip4_mfib_t *mfib)
      */
     ASSERT(0 == mfib_table->mft_total_route_counts);
     ASSERT(~0 != mfib_table->mft_table_id);
+
+    vec_foreach(srci, mfib_table->mft_src_route_counts)
+    {
+      ASSERT(0 == *srci);
+    }
+    vec_free(mfib_table->mft_src_route_counts);
 
     for (u32 i = 0; i < ARRAY_LEN (mfib->fib_entry_by_dst_address); i++)
       hash_free (mfib->fib_entry_by_dst_address[i]);
@@ -414,7 +421,7 @@ format_ip4_mfib_table_memory (u8 * s, va_list * args)
         total_memory += mfib_size;
     }
 
-    s = format(s, "%=30s %=6d %=12ld\n",
+    s = format(s, "%=30s %=6wd %=12ld\n",
                "IPv4 multicast",
                pool_elts(ip4_main.mfibs), total_memory);
 
@@ -568,7 +575,7 @@ ip4_show_mfib (vlib_main_t * vm,
                 uword * hash = mfib->fib_entry_by_dst_address[i];
                 uword n_elts = hash_elts (hash);
                 if (n_elts > 0)
-                    vlib_cli_output (vm, "%20d%16d", i, n_elts);
+                    vlib_cli_output (vm, "%20d%16wd", i, n_elts);
             }
             continue;
         }

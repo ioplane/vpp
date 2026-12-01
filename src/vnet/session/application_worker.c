@@ -24,6 +24,7 @@ app_worker_alloc (application_t * app)
   app_wrk->wrk_map_index = ~0;
   app_wrk->connects_seg_manager = APP_INVALID_SEGMENT_MANAGER_INDEX;
   clib_spinlock_init (&app_wrk->detached_seg_managers_lock);
+  clib_spinlock_init (&app_wrk->seg_adds_lock);
   vec_validate (app_wrk->wrk_evts, vlib_num_workers ());
   vec_validate (app_wrk->wrk_mq_congested, vlib_num_workers ());
   APP_DBG ("New app %v worker %u", app->name, app_wrk->wrk_index);
@@ -118,15 +119,17 @@ app_worker_free (app_worker_t * app_wrk)
   pool_free (app_wrk->half_open_table);
 
   /*
-   * Detached listener segment managers cleanup
+   * Detached listener segment managers cleanup. Freeing one removes it from the vector, so pop
    */
-  for (i = 0; i < vec_len (app_wrk->detached_seg_managers); i++)
+  while (vec_len (app_wrk->detached_seg_managers))
     {
-      sm = segment_manager_get (app_wrk->detached_seg_managers[i]);
+      sm = segment_manager_get (vec_pop (app_wrk->detached_seg_managers));
       segment_manager_init_free (sm);
     }
   vec_free (app_wrk->detached_seg_managers);
   clib_spinlock_free (&app_wrk->detached_seg_managers_lock);
+  clib_fifo_free (app_wrk->seg_adds);
+  clib_spinlock_free (&app_wrk->seg_adds_lock);
 
   if (CLIB_DEBUG)
     clib_memset (app_wrk, 0xfe, sizeof (*app_wrk));
@@ -150,6 +153,7 @@ app_worker_alloc_listener_segment_manager (app_worker_t *app_wrk)
 
   sm = segment_manager_alloc ();
   sm->app_wrk_index = app_wrk->wrk_index;
+  sm->app_index = app_wrk->app_index;
   segment_manager_init (sm);
 
   /* Once the first segment is mapped, don't remove it until unlisten */
@@ -184,6 +188,7 @@ app_worker_alloc_wrk_cl_session (app_worker_t *app_wrk, session_t *ls)
   session_handle_t lsh;
   app_listener_t *al;
   session_t *s;
+  int rv;
 
   al = app_listener_get (ls->al_index);
   sm = app_worker_get_listen_segment_manager (app_wrk, ls);
@@ -197,8 +202,11 @@ app_worker_alloc_wrk_cl_session (app_worker_t *app_wrk, session_t *ls)
   s->session_type = ls->session_type;
   s->connection_index = ls->connection_index;
 
-  segment_manager_alloc_session_fifos (sm, s->thread_index, &rx_fifo,
-				       &tx_fifo);
+  if ((rv = segment_manager_alloc_session_fifos (sm, s->thread_index, &rx_fifo, &tx_fifo)))
+    {
+      session_free (s);
+      return rv;
+    }
 
   rx_fifo->vpp_sh = s->handle;
   tx_fifo->vpp_sh = s->handle;
@@ -325,14 +333,33 @@ app_worker_listen_sep (app_listener_t **app_listener, session_endpoint_cfg_t *se
 int
 app_worker_init_listener (app_worker_t *app_wrk, session_t *ls, segment_manager_t *sm)
 {
-  /* Keep track of the segment manager for the listener or this worker */
-  hash_set (app_wrk->listeners_table, listen_session_get_handle (ls),
-	    segment_manager_index (sm));
+  /* Allocating the cl session can grow main's session pool, so ls may not be valid afterwards */
+  session_handle_t lsh = listen_session_get_handle (ls);
+  int rv;
 
-  if (ls->flags & SESSION_F_IS_CLESS)
-    return app_worker_alloc_wrk_cl_session (app_wrk, ls);
+  /* Keep track of the segment manager for the listener or this worker */
+  hash_set (app_wrk->listeners_table, lsh, segment_manager_index (sm));
+
+  if ((ls->flags & SESSION_F_IS_CLESS) && (rv = app_worker_alloc_wrk_cl_session (app_wrk, ls)))
+    {
+      hash_unset (app_wrk->listeners_table, lsh);
+      return rv;
+    }
 
   return 0;
+}
+
+/* Undo app_worker_init_listener, if it succeeded */
+static void
+app_worker_deinit_listener (app_worker_t *app_wrk, session_t *ls)
+{
+  session_handle_t lsh = listen_session_get_handle (ls);
+
+  if (!hash_get (app_wrk->listeners_table, lsh))
+    return;
+  if (ls->flags & SESSION_F_IS_CLESS)
+    app_worker_free_wrk_cl_session (app_wrk, ls);
+  hash_unset (app_wrk->listeners_table, lsh);
 }
 
 session_error_t
@@ -368,19 +395,28 @@ app_worker_start_listen (app_worker_t *app_wrk, app_listener_t **app_listener,
     {
       ls = session_get (al->session_index, 0);
       if ((rv = app_worker_init_listener (app_wrk, ls, sm)))
-	return rv;
+	goto error;
     }
 
   if (al->local_index != SESSION_INVALID_INDEX)
     {
       ls = session_get (al->local_index, 0);
       if ((rv = app_worker_init_listener (app_wrk, ls, sm)))
-	return rv;
+	goto error;
     }
 
   al->workers = clib_bitmap_set (al->workers, app_wrk->wrk_map_index, 1);
 
   return 0;
+
+error:
+  /* Undo the listeners initialized for this worker, and free their segment manager */
+  if (al->session_index != SESSION_INVALID_INDEX)
+    app_worker_deinit_listener (app_wrk, listen_session_get (al->session_index));
+  if (al->local_index != SESSION_INVALID_INDEX)
+    app_worker_deinit_listener (app_wrk, listen_session_get (al->local_index));
+  segment_manager_init_free (sm);
+  return rv;
 }
 
 static void
@@ -497,11 +533,12 @@ app_worker_init_accepted (session_t * s)
   segment_manager_t *sm;
   session_t *listener;
   application_t *app;
+  int rv;
 
   listener = listen_session_get_from_handle (s->listener_handle);
   app_wrk = application_listener_select_worker (listener);
   if (PREDICT_FALSE (app_worker_mq_is_congested (app_wrk)))
-    return -1;
+    return SESSION_E_REFUSED;
 
   s->app_wrk_index = app_wrk->wrk_index;
   app = application_get (app_wrk->app_index);
@@ -509,8 +546,8 @@ app_worker_init_accepted (session_t * s)
     s->flags |= SESSION_F_CUSTOM_FIFO_TUNING;
 
   sm = app_worker_get_listen_segment_manager (app_wrk, listener);
-  if (app_worker_alloc_session_fifos (sm, s))
-    return -1;
+  if ((rv = app_worker_alloc_session_fifos (sm, s)))
+    return rv;
 
   if (application_is_builtin_proxy (app))
     return app->cb_fns.proxy_write_early_data (s);
@@ -543,11 +580,12 @@ app_worker_init_accepted_ct (session_t *s)
   segment_manager_t *sm;
   session_t *listener;
   application_t *app;
+  int rv;
 
   listener = listen_session_get_from_handle (s->listener_handle);
   app_wrk = application_listener_select_worker (listener);
   if (PREDICT_FALSE (app_worker_mq_is_congested (app_wrk)))
-    return -1;
+    return SESSION_E_REFUSED;
 
   s->app_wrk_index = app_wrk->wrk_index;
   app = application_get (app_wrk->app_index);
@@ -555,8 +593,8 @@ app_worker_init_accepted_ct (session_t *s)
     s->flags |= SESSION_F_CUSTOM_FIFO_TUNING;
 
   sm = app_worker_get_listen_segment_manager (app_wrk, listener);
-  if (app_worker_alloc_session_fifos_ct (sm, s))
-    return -1;
+  if ((rv = app_worker_alloc_session_fifos_ct (sm, s)))
+    return rv;
 
   if (application_is_builtin_proxy (app))
     return app->cb_fns.proxy_write_early_data (s);
@@ -760,6 +798,19 @@ app_worker_own_session (app_worker_t * app_wrk, session_t * s)
   return 0;
 }
 
+/**
+ * Queue the reply to a worker update, so it reaches the app after the notifications queued while
+ * the session moved, e.g., the add for the segment its new fifos are in
+ */
+void
+app_worker_worker_update_notify (app_worker_t *app_wrk, session_handle_t sh)
+{
+  session_event_t evt = { .event_type = SESSION_CTRL_EVT_WORKER_UPDATE_REPLY,
+			  .session_handle = sh };
+
+  app_worker_add_event_custom (app_wrk, vlib_get_thread_index (), &evt);
+}
+
 int
 app_worker_connect_session (app_worker_t *app_wrk, session_endpoint_cfg_t *sep,
 			    session_handle_t *rsh)
@@ -863,7 +914,41 @@ app_worker_add_segment_notify (app_worker_t *app_wrk, u64 segment_handle)
   session_event_t evt = { .event_type = SESSION_CTRL_EVT_APP_ADD_SEGMENT,
 			  .as_u64[1] = segment_handle };
 
-  app_worker_add_event_custom (app_wrk, vlib_get_thread_index (), &evt);
+  /* Builtin apps have no mq, so no order to keep with other notifications */
+  if (app_worker_application_is_builtin (app_wrk))
+    {
+      app_worker_add_event_custom (app_wrk, vlib_get_thread_index (), &evt);
+      return;
+    }
+
+  /* Any vpp worker can use the segment once it's visible, and each flushes its own notifications.
+   * Queue the add for all of them, as flushes send adds first. So this must be called before the
+   * segment's lock, segment manager or custom segments, is released. No need to schedule a flush,
+   * the first worker that refers to the segment flushes the add */
+  clib_spinlock_lock (&app_wrk->seg_adds_lock);
+  clib_fifo_add1 (app_wrk->seg_adds, segment_handle);
+  clib_atomic_fetch_add_relax (&app_wrk->n_seg_adds, 1);
+  clib_spinlock_unlock (&app_wrk->seg_adds_lock);
+}
+
+/* Cancels a segment's queued add, if not sent yet, by invalidating its handle */
+static int
+app_worker_cancel_segment_add (app_worker_t *app_wrk, u64 segment_handle)
+{
+  u64 *handle;
+  int canceled = 0;
+
+  clib_spinlock_lock (&app_wrk->seg_adds_lock);
+  clib_fifo_foreach (handle, app_wrk->seg_adds, ({
+		       if (*handle == segment_handle)
+			 {
+			   *handle = SESSION_INVALID_HANDLE;
+			   canceled = 1;
+			 }
+		     }));
+  clib_spinlock_unlock (&app_wrk->seg_adds_lock);
+
+  return canceled;
 }
 
 void
@@ -871,6 +956,11 @@ app_worker_del_segment_notify (app_worker_t *app_wrk, u64 segment_handle)
 {
   session_event_t evt = { .event_type = SESSION_CTRL_EVT_APP_DEL_SEGMENT,
 			  .as_u64[1] = segment_handle };
+
+  /* App was not told about the segment yet, so it needs neither the add nor the del */
+  if (clib_atomic_load_relax_n (&app_wrk->n_seg_adds) &&
+      app_worker_cancel_segment_add (app_wrk, segment_handle))
+    return;
 
   app_worker_add_event_custom (app_wrk, vlib_get_thread_index (), &evt);
 }
@@ -883,8 +973,7 @@ app_wrk_send_fd (app_worker_t *app_wrk, int fd)
       vl_api_registration_t *reg;
       clib_error_t *error;
 
-      reg =
-	vl_mem_api_client_index_to_registration (app_wrk->api_client_index);
+      reg = vl_api_mem_client_index_to_registration (app_wrk->api_client_index);
       if (!reg)
 	{
 	  clib_warning ("no api registration for client: %u",
@@ -1023,9 +1112,12 @@ void
 app_worker_unset_wrk_mq_congested (app_worker_t *app_wrk,
 				   clib_thread_index_t thread_index)
 {
-  clib_atomic_fetch_sub_relax (&app_wrk->mq_congested, 1);
   ASSERT (thread_index == vlib_get_thread_index ());
+  /* Only workers that set it count, others may flush while the mq is congested */
+  if (!app_wrk->wrk_mq_congested[thread_index])
+    return;
   app_wrk->wrk_mq_congested[thread_index] = 0;
+  clib_atomic_fetch_sub_relax (&app_wrk->mq_congested, 1);
 }
 
 u8 *

@@ -3,9 +3,8 @@
  */
 
 #include <vcl/vcl_private.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
-#include <vnet/format_fns.h>
 #include <vnet/session/session.api_enum.h>
 #include <vnet/session/session.api_types.h>
 
@@ -112,13 +111,8 @@ vl_api_app_attach_reply_t_handler (vl_api_app_attach_reply_t * mp)
     }
   else
     {
-      segment_name = vl_api_from_api_to_new_c_string (&mp->segment_name);
-      rv =
-	vcl_segment_attach (segment_handle, segment_name, SSVM_SEGMENT_SHM,
-			    -1);
-      vec_free (segment_name);
-      if (rv != 0)
-	goto failed;
+      clib_warning ("vpp did not pass the segment as a memfd");
+      goto failed;
     }
 
   vcm->app_index = clib_net_to_host_u32 (mp->app_index);
@@ -206,13 +200,8 @@ vl_api_app_worker_add_del_reply_t_handler (vl_api_app_worker_add_del_reply_t *
     }
   else
     {
-      segment_name = vl_api_from_api_to_new_c_string (&mp->segment_name);
-      rv =
-	vcl_segment_attach (segment_handle, segment_name, SSVM_SEGMENT_SHM,
-			    -1);
-      vec_free (segment_name);
-      if (rv != 0)
-	goto failed;
+      clib_warning ("vpp did not pass the segment as a memfd");
+      goto failed;
     }
   wrk->bapi_app_state = STATE_APP_READY;
   VDBG (0, "worker %u vpp-worker %u added", wrk_index, wrk->vpp_wrk_index);
@@ -260,22 +249,13 @@ vl_api_app_del_cert_key_pair_reply_t_handler (
   _ (APP_DEL_CERT_KEY_PAIR_REPLY, app_del_cert_key_pair_reply)                \
   _ (APP_WORKER_ADD_DEL_REPLY, app_worker_add_del_reply)
 
-#define vl_endianfun	      /* define message structures */
-#include <vnet/session/session.api.h>
-#undef vl_endianfun
-
-#define vl_calcsizefun
-#include <vnet/session/session.api.h>
-#undef vl_calcsizefun
-
-/* instantiate all the print functions we know about */
-#define vl_printfun
-#include <vnet/session/session.api.h>
-#undef vl_printfun
-
 #define vl_api_version(n, v) static u32 api_version = v;
 #include <vnet/session/session.api.h>
 #undef vl_api_version
+
+/* the API descriptors of the file, to check the size of the messages */
+#include <vlibapi/api_desc.h>
+#include <vnet/session/session.api_desc.c>
 
 static void
 vcl_bapi_hookup (void)
@@ -295,16 +275,13 @@ vcl_bapi_hookup (void)
     .id = REPLY_MSG_ID_BASE + VL_API_##N,                                     \
     .name = #n,                                                               \
     .handler = vl_api_##n##_t_handler,                                        \
-    .endian = vl_api_##n##_t_endian,                                          \
-    .format_fn = vl_api_##n##_t_format,                                       \
     .size = sizeof (vl_api_##n##_t),                                          \
     .traced = (u32) 1,                                                        \
-    .tojson = vl_api_##n##_t_tojson,                                          \
-    .fromjson = vl_api_##n##_t_fromjson,                                      \
-    .calc_size = vl_api_##n##_t_calc_size,                                    \
   });
   foreach_sock_msg;
 #undef _
+
+  vl_api_desc_register (vlibapi_get_main (), &session_api_desc, REPLY_MSG_ID_BASE);
 }
 
 /*
@@ -490,8 +467,6 @@ vcl_bapi_cleanup (void)
   am->vl_input_queue = 0;
   am->msg_index_by_name_and_crc = 0;
   scm->socket_fd = 0;
-
-  vl_client_api_unmap ();
 }
 
 static int

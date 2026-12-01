@@ -5,7 +5,8 @@ VAT2
 ====
 
 VAT2 is a CLI tool to exercise VPP's :ref:`binary API <vpp_binapi>`
-via shared memory mainly for testing purposes.
+via shared memory mainly for testing purposes. The shared memory
+region is a memfd, which ``vat2`` gets from VPP through the API socket.
 
 History
 -------
@@ -22,20 +23,36 @@ Installation
 When distributed in binary packages it is installed from the ``vpp`` package.
 It is available since VPP `release v21.01 <https://docs.fd.io/vpp/24.10/aboutvpp/releasenotes/v21.01.html>`_.
 
+Where the API comes from
+------------------------
+
+``vat2`` does not have the messages built in. A message is sent with the API
+of the VPP which it is connected to: ``vat2`` asks it for the description of
+its API (``get_api_json``), creates the :ref:`API descriptors
+<vpp_api_descriptors>` from it and converts the JSON to the message and the
+reply to JSON with them. So ``vat2`` knows every message of every plugin
+which VPP has loaded, in the version VPP has it.
+
+``--template`` and ``--dump-apis`` do not need a running VPP: they read the
+``.api.json`` files which are installed in ``<prefix>/share/vpp/api``, or in
+the directory given with ``--api-dir``, and ask a running VPP only if there
+are no files. The ``--plugin-path`` option is not used any more.
+
 Usage examples
 --------------
 
 Here are a few working examples to get you started.
 
-If you started ``vpp`` with an api-segment prefix,
-you must use the same prefix with ``vat2`` also:
+``vat2`` connects to the API socket, ``/run/vpp/api.sock`` by default, and
+exchanges the messages through the memfd region VPP passes over it.
+If you started ``vpp`` with a different socket, pass it with ``--socket``:
 
 .. code-block:: console
 
-  # vpp "api-segment { prefix vpp0 } unix { cli-listen /run/vpp/cli-vpp0.sock log /var/log/vpp/vpp0.log } api-trace { on } statseg { socket-name /run/vpp/statseg-vpp0.sock }"
-  # vat2 --prefix vpp0 show_version '{}'
+  # vpp "unix { cli-listen /run/vpp/cli-vpp0.sock log /var/log/vpp/vpp0.log } socksvr { socket-name /run/vpp/api-vpp0.sock } api-trace { on } statseg { socket-name /run/vpp/statseg-vpp0.sock }"
+  # vat2 --socket /run/vpp/api-vpp0.sock show_version '{}'
 
-But let's stick to not having a prefix.
+But let's stick to the default socket.
 The simplest call to print VPP's version.
 ``-d`` prints debug information:
 
@@ -44,12 +61,9 @@ The simplest call to print VPP's version.
   # kill $( pgrep vpp )
   # vpp "unix { cli-listen /run/vpp/cli-vpp0.sock log /var/log/vpp/vpp0.log } api-trace { on } statseg { socket-name /run/vpp/statseg-vpp0.sock }"
   # vat2 -d show_version '{}'
-  debug = 1, filename = (null), template = (null), shared memory prefix: (null)
+  debug = 1, filename = (null), template = (null), api socket: (null)
   Non-option argument show_version
   Non-option argument {}
-  Plugin Path /usr/lib/x86_64-linux-gnu/vat2_plugins
-  Opening path: /usr/lib/x86_64-linux-gnu/vat2_plugins
-  Loaded 138 plugins
   {
           "_msgname":     "show_version_reply",
           "_crc": "c919bde1",
@@ -60,7 +74,7 @@ The simplest call to print VPP's version.
           "build_directory":      "/w/workspace/vpp-merge-2406-ubuntu2204-x86_64"
   }
 
-Make ``vat2`` print the API messages it knows:
+Make ``vat2`` print the API messages it knows (from the ``.api.json`` files):
 
 .. code-block:: console
 

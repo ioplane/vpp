@@ -5,9 +5,8 @@
 #include <string.h> // Add this include for memcmp
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/ip/ip_types_api.h>
-#include <vnet/format_fns.h>
 #include <sasc/sasc.api_enum.h>
 #include <sasc/sasc.api_types.h>
 // #include <sasc/sasc_types_funcs.h>

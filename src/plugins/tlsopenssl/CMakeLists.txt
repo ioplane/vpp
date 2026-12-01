@@ -22,12 +22,10 @@ if(OPENSSL_FOUND AND OPENSSL_VERSION VERSION_GREATER_EQUAL "1.1.0")
     tls_openssl_api.c
     tls_async.c
     dtls_bio.c
+    tls_timers.c
 
     API_FILES
     tls_openssl.api
-
-    API_TEST_SOURCES
-    tls_openssl_test.c
 
     LINK_LIBRARIES
     ${OPENSSL_LIBRARIES}

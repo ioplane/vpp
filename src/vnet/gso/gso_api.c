@@ -7,10 +7,9 @@
  */
 
 #include <vnet/vnet.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/gso/gso.h>
 
-#include <vnet/format_fns.h>
 #include <vnet/gso/gso.api_enum.h>
 #include <vnet/gso/gso.api_types.h>
 
@@ -24,15 +23,13 @@ static void
   vl_api_feature_gso_enable_disable_reply_t *rmp;
   int rv = 0;
 
-  VALIDATE_SW_IF_INDEX (mp);
+  VALIDATE_SW_IF_INDEX_END (mp);
 
-  rv =
-    vnet_sw_interface_gso_enable_disable (ntohl (mp->sw_if_index),
-					  mp->enable_disable);
+  rv = vnet_sw_interface_gso_enable_disable (mp->sw_if_index, mp->enable_disable);
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO (VL_API_FEATURE_GSO_ENABLE_DISABLE_REPLY);
+  REPLY_MACRO_END (VL_API_FEATURE_GSO_ENABLE_DISABLE_REPLY);
 }
 
 #include <vnet/gso/gso.api.c>

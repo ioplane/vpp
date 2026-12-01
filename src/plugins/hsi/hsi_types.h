@@ -8,17 +8,42 @@
 
 #include <vnet/ip/ip46_address.h>
 #include <vnet/session/session.h>
+#include <vppinfra/tw_timer_2t_1w_2048sl.h>
 
 #define HSI_TCP_DRAIN_CACHE_DEFAULT_PACKETS	  16
 #define HSI_TCP_DRAIN_NO_PROGRESS_DEFAULT_TIMEOUT 10.0
 /* Drains complete on events, timeouts are checked at this interval */
 #define HSI_TCP_DRAIN_SCAN_INTERVAL		  0.1
+/* Udp has no acks, so drains are also checked at this interval */
+#define HSI_UDP_DRAIN_SCAN_INTERVAL 1e-3
+/* Timer handlers return this when they have nothing pending */
+#define HSI_TIMER_NONE				  1e30
 #define HSI_UDP_DRAIN_CACHE_DEFAULT_PACKETS	  3
 #define HSI_UDP_DRAIN_NO_PROGRESS_DEFAULT_TIMEOUT 10.0
 #define HSI_UDP_IDLE_DEFAULT_TIMEOUT		  300.0
 #define HSI_TCP_FIN_WAIT_DEFAULT_TIMEOUT	  2.0
+/* Like tcp's fin-wait-1 timeout, which bounds half-closes */
+#define HSI_TCP_HALF_CLOSE_DEFAULT_TIMEOUT	  60.0
+#define HSI_TCP_IDLE_TIMEOUT_NEVER		  ((u32) ~0)
+/* Like tcp, which keeps idle established connections */
+#define HSI_TCP_IDLE_DEFAULT_TIMEOUT		  HSI_TCP_IDLE_TIMEOUT_NEVER
 #define HSI_POSTPONED_CLEANUP_TIME		  0.1
 #define HSI_MQ_DEFAULT_LENGTH			  4096
+
+/* Timer wheel tick. Timers fire at most this late, or twice this if armed for
+ * less than a tick, so idle flows are detected that late */
+#define HSI_WHEEL_TICK 1.0
+/* Longest a wheel timer can be armed for, one wheel turn */
+#define HSI_WHEEL_MAX_TICKS	 2047
+#define HSI_WHEEL_HANDLE_INVALID ((u32) ~0)
+
+/* Wheel timers, the wheel supports two */
+typedef enum hsi_wheel_timer_
+{
+  HSI_WHEEL_TIMER_UDP_IDLE,
+  HSI_WHEEL_TIMER_TCP_IDLE,
+  HSI_WHEEL_N_TIMERS,
+} hsi_wheel_timer_t;
 
 typedef struct hsi_tcp_track_snapshot_
 {
@@ -38,6 +63,8 @@ typedef struct hsi_tcp_track_snapshot_
   u8 rcv_wscale;
   u8 snd_wscale;
   u32 next_node_opaque;
+  /** Pair's idle timeout, see hsi_track_args_t */
+  u32 idle_timeout;
 } hsi_tcp_track_snapshot_t;
 
 typedef struct hsi_tcp_track_commit_req_
@@ -88,6 +115,8 @@ typedef struct hsi_msg_ hsi_msg_t;
   _ (tcp_fin_cleanup, u64, "tcp-fin-cleanup")                                                      \
   _ (tcp_fin_wait_started, u64, "tcp-fin-wait-started")                                            \
   _ (tcp_fin_wait_cleanup, u64, "tcp-fin-wait-cleanup")                                            \
+  _ (tcp_half_close_cleanup, u64, "tcp-half-close-cleanup")                                        \
+  _ (tcp_idle_cleanup, u64, "tcp-idle-cleanup")                                                    \
   _ (tcp_rst_cleanup, u64, "tcp-rst-cleanup")                                                      \
   _ (udp_track_accepted, u64, "udp-track-accepted")                                                \
   _ (udp_track_failed, u64, "udp-track-failed")                                                    \
@@ -114,6 +143,7 @@ typedef struct hsi_msg_ hsi_msg_t;
   _ (rpc_self, u64, "rpc-self")                                                                    \
   _ (mq_msgs, u64, "mq-msgs")                                                                      \
   _ (mq_doorbells, u64, "mq-doorbells")                                                            \
+  _ (local_msgs, u64, "local-msgs")                                                                \
   _ (mq_full, u64, "mq-full")
 
 typedef struct hsi_worker_stats_
@@ -135,11 +165,27 @@ typedef struct hsi_tcp_fin_wait_elt_
   f64 start;
 } hsi_tcp_fin_wait_elt_t;
 
+typedef struct hsi_udp_idle_elt_
+{
+  /** Flow key, see hsi_udp_session_conn_key_from_connection */
+  uword key;
+  /** Last activity seen, flow can't be idle before this plus the timeout */
+  f64 last_active;
+  /** Idle timer, HSI_WHEEL_HANDLE_INVALID if not armed */
+  u32 timer_handle;
+  /** See hsi_udp_idle_state_t */
+  u8 state;
+} hsi_udp_idle_elt_t;
+
 typedef struct hsi_worker_
 {
-  /** Messages from other workers, or this one, see hsi_mq_send */
+  /** Messages from other workers, see hsi_mq_send. Other workers write
+   * these, so they don't share a cache line with what the worker uses */
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   clib_spinlock_t mq_lock;
   hsi_msg_t *mq;
+
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
   /** Messages being handled, owned by this worker */
   hsi_msg_t *mq_msgs;
   hsi_tcp_drain_t *tcp_drains;
@@ -147,25 +193,31 @@ typedef struct hsi_worker_
   session_handle_t *tcp_drain_update_handles;
   f64 tcp_drain_next_scan;
   uword *tcp_fin_wait_by_session_conn;
-  /** Fin-wait entries in the order they expire, deleted ones included */
+  /** Fin-wait entries, also of half-closed pairs, in the order they expire,
+   * deleted ones included */
   hsi_tcp_fin_wait_elt_t *tcp_fin_wait_fifo;
   hsi_worker_stats_t stats;
-  u8 tcp_drain_time_registered;
-  u8 tcp_drain_time_unregister_pending;
-  u8 tcp_fin_wait_time_registered;
-  u8 tcp_fin_wait_time_unregister_pending;
   uword *udp_track_peer_by_session_conn;
   hsi_udp_drain_t *udp_drains;
   uword *udp_drain_by_session_conn;
   session_handle_t *udp_drain_update_handles;
+  f64 udp_drain_next_scan;
+  /** Udp idle entry index by flow key */
   uword *udp_idle_by_session_conn;
-  uword *udp_idle_update_keys;
-  u8 udp_drain_time_registered;
-  u8 udp_drain_time_unregister_pending;
-  u8 udp_idle_time_registered;
-  u8 udp_idle_time_unregister_pending;
+  hsi_udp_idle_elt_t *udp_idle_elts;
   hsi_cleanup_req_t *pending_cleanups;
-  u8 pending_cleanups_registered;
+  /** Messages this worker sent itself, see hsi_mq_send */
+  hsi_msg_t *local_msgs;
+  /** Main loop the last local message was added in */
+  u32 local_msgs_loop;
+  /** Next time hsi timers have to run, see hsi_timer_schedule */
+  f64 timer_next;
+  u8 timer_registered;
+  u32 wheel_n_armed;
+  /** Indices of expired timers, by timer */
+  u32 *wheel_expired[HSI_WHEEL_N_TIMERS];
+  /** Long timers, e.g., for idle flows, see hsi_wheel_arm. Last, it's big */
+  tw_timer_wheel_2t_1w_2048sl_t wheel;
 } hsi_worker_t;
 
 #define hsi_worker_counter_inc(_wrk, _counter)                                                     \
@@ -210,6 +262,10 @@ typedef struct hsi_main_
   f64 udp_drain_no_progress_timeout;
   f64 udp_idle_timeout;
   f64 tcp_fin_wait_timeout;
+  f64 tcp_half_close_timeout;
+  /** For pairs tracked without their own, see hsi_track_args_t. Seconds,
+   * HSI_TCP_IDLE_TIMEOUT_NEVER if idle pairs are kept */
+  u32 tcp_idle_timeout;
   f64 postponed_cleanup_time;
   u32 mq_length;
 

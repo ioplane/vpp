@@ -45,7 +45,7 @@
 #include <vnet/ip/reass/ip6_sv_reass.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/sfdp/service.h>
 #define SFDP_DEFAULT_BITMAP SFDP_SERVICE_MASK (drop)
 
@@ -301,7 +301,7 @@ sfdp_tenant_add_del (sfdp_main_t *sfdp, u32 tenant_id, u32 context_id,
 	{
 	  err = clib_error_return (0,
 				   "Can't create tenant with id %d"
-				   " (already exists with index %d)",
+				   " (already exists with index %lld)",
 				   tenant_id, kv.value);
 	}
     }

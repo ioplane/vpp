@@ -16,7 +16,7 @@
 #include <daemon.h>
 #include <utils/debug.h>
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/ipsec/ipsec.h>
 #include <vnet/vnet.h>
 #include <collections/hashtable.h>
@@ -25,9 +25,8 @@
 #include <vpp-api/client/stat_client.h>
 
 #define vl_typedefs
-#define vl_endianfun
 /* Include the (first) vlib-api API definition layer */
-#include <vlibmemory/vl_memory_api_h.h>
+#include <vlibapi/vl_memory_api_h.h>
 /* Include the current layer (third) vpp API definition layer */
 #include <vpp/api/vpe_types.api.h>
 #include <vpp/api/vpe.api.h>
@@ -39,7 +38,6 @@
 #include <vnet/interface.api_enum.h>
 #include <vnet/interface.api_types.h>
 #undef vl_typedefs
-#undef vl_endianfun
 
 #include "kernel_vpp_ipsec.h"
 #include "kernel_vpp_shared.h"
@@ -261,13 +259,13 @@ set_arp (char *ipStr, char *if_name, bool add)
   fp = fopen (file, "rb");
   while (fp && ((nread = getline (&buffer, &len, fp)) != -1))
     {
-      sscanf (buffer, "%s %*s %*s %s %*s %*s", &buf[0], &buf[1]);
-      inet_aton (&buf[0], &addr);
+      sscanf (buffer, "%19s %*s %*s %19s %*s %*s", buf[0], buf[1]);
+      inet_aton (buf[0], (struct in_addr *) &addr);
 
       if (addr == *((u32 *) (ipStr)))
 	{
-	  sscanf (buf[1], "%02x:%02x:%02x:%02x:%02x:%02x", &mac[0], &mac[1],
-		  &mac[2], &mac[3], &mac[4], &mac[5]);
+	  sscanf (buf[1], "%02hhx:%02hhx:%02hhx:%02hhx:%02hhx:%02hhx", &mac[0], &mac[1], &mac[2],
+		  &mac[3], &mac[4], &mac[5]);
 	  u16 msg_id =
 	    vl_msg_api_get_msg_index ((u8 *) "ip_neighbor_add_del_0607c257");
 	  mp->_vl_msg_id = htons (msg_id);
@@ -1445,6 +1443,19 @@ METHOD (kernel_ipsec_t, add_sa, status_t, private_kernel_vpp_ipsec_t *this,
   kernel_ipsec_sa_id_t *sa_id;
   sa_t *sa;
   int key_len = data->enc_key.len;
+
+#if STRONGSWAN_VERSION_MAJOR > 6 ||                                                                \
+  (STRONGSWAN_VERSION_MAJOR == 6 &&                                                                \
+   (STRONGSWAN_VERSION_MINOR > 0 ||                                                                \
+    (STRONGSWAN_VERSION_MINOR == 0 && STRONGSWAN_VERSION_PATCH >= 2)))
+  /* strongSwan 6.0.2 added IP-TFS mode and per-CPU SAs. Refuse them rather than install SAs that
+   * do something else, e.g., IP-TFS SAs would not be in tunnel mode */
+  if (data->mode == MODE_IPTFS || data->cpu != CPU_ID_MAX)
+    {
+      DBG1 (DBG_KNL, "IP-TFS and per-CPU SAs are not supported");
+      return NOT_SUPPORTED;
+    }
+#endif
 
   if ((data->enc_alg == ENCR_AES_CTR) ||
       (data->enc_alg == ENCR_AES_GCM_ICV8) ||

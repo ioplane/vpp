@@ -14,9 +14,8 @@
 #include <ioam/export-common/ioam_export.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/ip/ip6_hop_by_hop.h>
-#include <vnet/format_fns.h>
 
 /* define message IDs */
 #include <ioam/export/ioam_export.api_enum.h>
@@ -80,7 +79,7 @@ static void vl_api_ioam_export_ip6_enable_disable_t_handler
 				       mp->collector_address,
 				       (ip4_address_t *) mp->src_address);
 
-  REPLY_MACRO (VL_API_IOAM_EXPORT_IP6_ENABLE_DISABLE_REPLY);
+  REPLY_MACRO_END (VL_API_IOAM_EXPORT_IP6_ENABLE_DISABLE_REPLY);
 }
 
 static clib_error_t *
@@ -150,7 +149,7 @@ ioam_export_init (vlib_main_t * vm)
   /* Ask for a correctly-sized block of API message decode slots */
   em->msg_id_base = setup_message_id_table ();
 
-  em->unix_time_0 = (u32) time (0);	/* Store starting time */
+  em->unix_time_0 = time (0); /* Store starting time */
   em->vlib_time_0 = vlib_time_now (vm);
 
   /* Hook this export node to ip6-hop-by-hop */

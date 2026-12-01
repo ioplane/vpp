@@ -377,16 +377,11 @@ fifo_segment_attach (fifo_segment_main_t * sm, fifo_segment_create_args_t * a)
 
   pool_get_zero (sm->segments, fs);
 
-  fs->fs_index = fs - sm->segments;
-  fs->sm_index = ~0;
   fs->ssvm.ssvm_size = a->segment_size;
   fs->ssvm.my_pid = getpid ();
   fs->ssvm.name = format (0, "%s%c", a->segment_name, 0);
   fs->ssvm.requested_va = 0;
-  if (a->segment_type == SSVM_SEGMENT_MEMFD)
-    fs->ssvm.fd = a->memfd_fd;
-  else
-    fs->ssvm.attach_timeout = sm->timeout_in_seconds;
+  fs->ssvm.fd = a->memfd_fd;
 
   if ((rv = ssvm_client_init (&fs->ssvm, a->segment_type)))
     {
@@ -446,11 +441,9 @@ fifo_segment_info (fifo_segment_t * seg, char **address, size_t * size)
 }
 
 void
-fifo_segment_main_init (fifo_segment_main_t * sm, u64 baseva,
-			u32 timeout_in_seconds)
+fifo_segment_main_init (fifo_segment_main_t *sm, u64 baseva)
 {
   sm->next_baseva = baseva;
-  sm->timeout_in_seconds = timeout_in_seconds;
 }
 
 static inline u32
@@ -895,8 +888,7 @@ fifo_segment_alloc_fifo_w_slice (fifo_segment_t * fs, u32 slice_index,
 
   svm_fifo_init (f, data_bytes);
 
-  f->segment_manager = fs->sm_index;
-  f->segment_index = fs->fs_index;
+  f->segment_handle = fs->handle;
 
   fss = fsh_slice_get (fsh, slice_index);
   pfss = fs_slice_private_get (fs, slice_index);
@@ -929,7 +921,7 @@ fifo_segment_alloc_fifo_w_offset (fifo_segment_t *fs, uword offset)
   f->shr = sf;
 
   f->ooos_list_head = OOO_SEGMENT_INVALID_INDEX;
-  f->segment_index = SVM_FIFO_INVALID_INDEX;
+  f->app_segment_index = SVM_FIFO_INVALID_INDEX;
   f->refcnt = 1;
   return f;
 }
@@ -1539,8 +1531,6 @@ format_fifo_segment_type (u8 * s, va_list * args)
     s = format (s, "%s", "private");
   else if (st == SSVM_SEGMENT_MEMFD)
     s = format (s, "%s", "memfd");
-  else if (st == SSVM_SEGMENT_SHM)
-    s = format (s, "%s", "shm");
   else
     s = format (s, "%s", "unknown");
   return s;

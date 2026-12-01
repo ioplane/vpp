@@ -45,8 +45,25 @@ jobs:
       matrix:
         build_type: ['debug', 'release']
         executor_arch: ['x86_64', 'aarch64']
-        os: ['ubuntu2604']
+        os: ['ubuntu2204']
         class: ['builder']
+        include:
+          - build_type: 'release'
+            executor_arch: 'x86_64'
+            os: 'ubuntu2404'
+            class: 'builder'
+          - build_type: 'release'
+            executor_arch: 'aarch64'
+            os: 'ubuntu2404'
+            class: 'builder'
+          - build_type: 'debug'
+            executor_arch: 'aarch64'
+            os: 'ubuntu2404'
+            class: 'builder'
+          - build_type: 'debug'
+            executor_arch: 'aarch64'
+            os: 'ubuntu2604'
+            class: 'builder'
 
     env:
       MATRIX_BUILD_TYPE: ${{ matrix.build_type }}
@@ -59,7 +76,12 @@ jobs:
       WORKSPACE: /scratch/docker-build/vpp
       CCACHE_DIR: /scratch/ccache/${{ matrix.os }}-${{ matrix.executor_arch }}
       MAKE_PARALLEL_JOBS: 16
-      MAKE_TEST_OS: 'ubuntu-26.04'
+      MAKE_TEST_OS: >-
+        ${{ matrix.os == 'ubuntu2204' && 'ubuntu-22.04' ||
+            matrix.os == 'ubuntu2404' && 'ubuntu-24.04' || 'ubuntu-26.04' }}
+      VPPAPIGEN_TEST_OS: >-
+        ${{ matrix.os == 'ubuntu2204' && 'ubuntu-22.04' ||
+            matrix.os == 'ubuntu2404' && 'ubuntu-24.04' || 'ubuntu-26.04' }}
       TEST_JOBS: 4
       SHM_SIZE: ${{ matrix.executor_arch == 'aarch64' && '4096M' || '2048M' }}
       TUI_LINE: "*******************************************************************"
@@ -143,7 +165,7 @@ jobs:
 
       - name: MAKETEST VPP
         if: success()
-        uses: fdio/vpp/.github/actions/vpp-make-test@03f35503fee57df2348617498db28fde557a3880
+        uses: fdio/vpp/.github/actions/vpp-make-test@79d9bb725f9e4deffebe0171b0ad48f8bb20df99
         timeout-minutes: 180
         with:
           LOG_DIR: ${{ env.LOG_DIR }}
@@ -151,6 +173,7 @@ jobs:
           BUILD_TYPE: ${{ matrix.build_type }}
           TEST_JOBS: ${{ env.TEST_JOBS }}
           MAKE_TEST_OS: ${{ env.MAKE_TEST_OS }}
+          VPPAPIGEN_TEST_OS: ${{ env.VPPAPIGEN_TEST_OS }}
           TUI_LINE: ${{ env.TUI_LINE }}
 
       - name: AWS S3 Publish Logs

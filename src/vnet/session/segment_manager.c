@@ -49,6 +49,7 @@ typedef struct segment_manager_main_
 {
   segment_manager_t *segment_managers;	/**< Pool of segment managers */
   u32 seg_name_counter;			/**< Counter for segment names */
+  u32 seg_generation;			/**< Generation of the last segment created */
 
   /*
    * Configuration
@@ -80,8 +81,7 @@ do {									\
 static segment_manager_props_t *
 segment_manager_properties_get (segment_manager_t * sm)
 {
-  app_worker_t *app_wrk = app_worker_get (sm->app_wrk_index);
-  return application_get_segment_manager_properties (app_wrk->app_index);
+  return application_get_segment_manager_properties (sm->app_index);
 }
 
 segment_manager_props_t *
@@ -158,6 +158,13 @@ segment_manager_add_segment_inline (segment_manager_t *sm, uword segment_size,
 
   pool_get_zero (sm->segments, fs);
 
+  /* Segment index must fit in segment handles */
+  if (PREDICT_FALSE (fs - sm->segments > SEGMENT_HANDLE_SEG_INDEX_MASK))
+    {
+      pool_put (sm->segments, fs);
+      goto done;
+    }
+
   /*
    * Allocate ssvm segment
    */
@@ -187,8 +194,7 @@ segment_manager_add_segment_inline (segment_manager_t *sm, uword segment_size,
 
   if ((rv = ssvm_server_init (&fs->ssvm, props->segment_type)))
     {
-      clib_warning ("svm_master_init ('%v', %u) failed", seg_name,
-		    segment_size);
+      clib_warning ("svm_master_init ('%v', %wu) failed", seg_name, segment_size);
       pool_put (sm->segments, fs);
       goto done;
     }
@@ -209,8 +215,8 @@ segment_manager_add_segment_inline (segment_manager_t *sm, uword segment_size,
    * Save segment index before dropping lock, if any held
    */
   fs_index = fs - sm->segments;
-  fs->fs_index = fs_index;
-  fs->sm_index = segment_manager_index (sm);
+  fs->handle = segment_manager_make_segment_handle (
+    segment_manager_index (sm), clib_atomic_add_fetch (&smm->seg_generation, 1), fs_index);
 
   /*
    * Set watermarks in segment
@@ -249,7 +255,19 @@ segment_manager_add_segment2 (segment_manager_t *sm, uword segment_size,
 			      u8 flags)
 {
   return segment_manager_add_segment_inline (sm, segment_size, 0, flags,
-					     vlib_num_workers ());
+					     vlib_num_workers () > 0 /* need_lock */);
+}
+
+/* Free segment without telling the app, e.g., one it was never told about */
+static void
+sm_segment_free (segment_manager_t *sm, fifo_segment_t *fs)
+{
+  fifo_segment_cleanup (fs);
+  ssvm_delete (&fs->ssvm);
+
+  if (CLIB_DEBUG)
+    clib_memset (fs, 0xfb, sizeof (*fs));
+  pool_put (sm->segments, fs);
 }
 
 /**
@@ -270,12 +288,7 @@ segment_manager_del_segment (segment_manager_t *sm, fifo_segment_t *fs)
 	}
     }
 
-  fifo_segment_cleanup (fs);
-  ssvm_delete (&fs->ssvm);
-
-  if (CLIB_DEBUG)
-    clib_memset (fs, 0xfb, sizeof (*fs));
-  pool_put (sm->segments, fs);
+  sm_segment_free (sm, fs);
 }
 
 static fifo_segment_t *
@@ -335,29 +348,33 @@ u64
 segment_manager_segment_handle (segment_manager_t * sm,
 				fifo_segment_t * segment)
 {
-  u32 segment_index = segment_manager_segment_index (sm, segment);
-  return (((u64) segment_manager_index (sm) << 32) | segment_index);
+  return segment->handle;
 }
 
-u64
-segment_manager_make_segment_handle (u32 segment_manager_index,
-				     u32 segment_index)
-{
-  return (((u64) segment_manager_index << 32) | segment_index);
-}
-
+/**
+ * Looks up a segment by handle and, if found, returns it with the segment manager's reader lock
+ * held. Notifications are queued, so the segment may be gone by the time its handle is used, or
+ * its slot may hold a newer segment.
+ */
 fifo_segment_t *
-segment_manager_get_segment_w_handle (u64 segment_handle)
+segment_manager_get_segment_w_handle_and_lock (u64 segment_handle)
 {
   u32 sm_index, segment_index;
   segment_manager_t *sm;
+  fifo_segment_t *fs;
 
-  segment_manager_parse_segment_handle (segment_handle, &sm_index,
-					&segment_index);
-  sm = segment_manager_get (sm_index);
-  if (!sm || pool_is_free_index (sm->segments, segment_index))
+  segment_manager_parse_segment_handle (segment_handle, &sm_index, &segment_index);
+  if (!(sm = segment_manager_get_if_valid (sm_index)))
     return 0;
-  return pool_elt_at_index (sm->segments, segment_index);
+
+  clib_rwlock_reader_lock (&sm->segments_rwlock);
+  fs = segment_manager_get_segment_if_valid (sm, segment_index);
+  if (!fs || fs->handle != (segment_handle & ~SEGMENT_HANDLE_CT_CLIENT))
+    {
+      clib_rwlock_reader_unlock (&sm->segments_rwlock);
+      return 0;
+    }
+  return fs;
 }
 
 /**
@@ -392,6 +409,9 @@ segment_manager_alloc (void)
   segment_manager_t *sm;
 
   pool_get_zero (smm->segment_managers, sm);
+  /* Index must fit in segment handles. The largest is reserved, so ct client handles don't collide
+   * with vcl's handles for vpp worker segments (~0 - wrk - 1). Release builds don't check */
+  ASSERT (sm - smm->segment_managers < SEGMENT_HANDLE_SM_INDEX_MASK);
   clib_rwlock_init (&sm->segments_rwlock);
   return sm;
 }
@@ -559,7 +579,10 @@ sm_free_w_index_helper (void *arg)
 
   ASSERT (vlib_get_thread_index () == 0);
 
-  if ((sm = segment_manager_get_if_valid (sm_index)))
+  /* Workers freeing the last fifos of a detached segment manager concurrently can each request its
+   * free. Later requests may find the index reused, so only free detached managers without fifos */
+  if ((sm = segment_manager_get_if_valid (sm_index)) && segment_manager_app_detached (sm) &&
+      !segment_manager_has_fifos (sm))
     segment_manager_free (sm);
 }
 
@@ -914,10 +937,11 @@ segment_manager_dealloc_fifos (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo)
 
   /* It's possible to have no segment manager if the session was removed
    * as result of a detach. */
-  if (!(sm = segment_manager_get_if_valid (rx_fifo->segment_manager)))
+  if (!(sm =
+	  segment_manager_get_if_valid (segment_manager_handle_sm_index (rx_fifo->segment_handle))))
     return;
 
-  segment_index = rx_fifo->segment_index;
+  segment_index = segment_manager_handle_segment_index (rx_fifo->segment_handle);
   fs = segment_manager_get_segment_w_lock (sm, segment_index);
 
   fifo_segment_free_fifo (fs, rx_fifo);
@@ -956,11 +980,12 @@ segment_manager_detach_fifo (svm_fifo_t **f)
   segment_manager_t *sm;
   fifo_segment_t *fs;
 
-  sm = segment_manager_get_if_valid ((*f)->segment_manager);
+  sm = segment_manager_get_if_valid (segment_manager_handle_sm_index ((*f)->segment_handle));
   if (PREDICT_FALSE (!sm))
     return;
 
-  fs = segment_manager_get_segment_w_lock (sm, (*f)->segment_index);
+  fs = segment_manager_get_segment_w_lock (
+    sm, segment_manager_handle_segment_index ((*f)->segment_handle));
   fifo_segment_detach_fifo (fs, f);
   segment_manager_segment_reader_unlock (sm);
 }
@@ -971,11 +996,12 @@ segment_manager_attach_fifo (svm_fifo_t **f, session_t *s)
   segment_manager_t *sm;
   fifo_segment_t *fs;
 
-  sm = segment_manager_get_if_valid ((*f)->segment_manager);
+  sm = segment_manager_get_if_valid (segment_manager_handle_sm_index ((*f)->segment_handle));
   if (PREDICT_FALSE (!sm))
     return;
 
-  fs = segment_manager_get_segment_w_lock (sm, (*f)->segment_index);
+  fs = segment_manager_get_segment_w_lock (
+    sm, segment_manager_handle_segment_index ((*f)->segment_handle));
   fifo_segment_attach_fifo (fs, f, s->thread_index);
   segment_manager_segment_reader_unlock (sm);
 
@@ -1103,7 +1129,7 @@ format_segment_manager_flags (u8 *s, va_list *args)
   while (entry->str)
     {
       if (flags & entry->bit)
-	s = format (s, "%s ", entry->str, entry->bit);
+	s = format (s, "%s ", entry->str);
       entry++;
     }
   return s;
@@ -1127,12 +1153,11 @@ format_segment_manager (u8 *s, va_list *args)
   max_fifo_size = sm->max_fifo_size;
 
   s = format (s,
-	      "[%u] %v app-wrk: %u segs: %u max-fifo-sz: %U "
+	      "[%u] %v app-wrk: %u segs: %wu max-fifo-sz: %U "
 	      "wmarks: %u %u %s flags: %U",
-	      segment_manager_index (sm), app ? app->name : 0,
-	      sm->app_wrk_index, pool_elts (sm->segments), format_memory_size,
-	      max_fifo_size, sm->high_watermark, sm->low_watermark,
-	      custom_logic ? "custom-tuning" : "no-tuning",
+	      segment_manager_index (sm), app ? app->name : 0, sm->app_wrk_index,
+	      pool_elts (sm->segments), format_memory_size, max_fifo_size, sm->high_watermark,
+	      sm->low_watermark, custom_logic ? "custom-tuning" : "no-tuning",
 	      format_segment_manager_flags, (int) sm->flags);
 
   if (!verbose || !pool_elts (sm->segments))
@@ -1160,8 +1185,7 @@ segment_manager_show_fn (vlib_main_t * vm, unformat_input_t * input,
 
   if (!unformat_user (input, unformat_line_input, line_input))
     {
-      vlib_cli_output (vm, "%d segment managers allocated",
-		       pool_elts (smm->segment_managers));
+      vlib_cli_output (vm, "%wd segment managers allocated", pool_elts (smm->segment_managers));
       return 0;
     }
 
@@ -1296,10 +1320,111 @@ segment_manager_set_watermarks (segment_manager_t * sm,
 
 /* custom segment stuff */
 
+/* Clients map the server's segments as well. Their handles must differ from the server's when the
+ * client is the server's own app worker. */
 static inline u64
-ct_client_seg_handle (u64 server_sh, u32 client_wrk_index)
+ct_client_seg_handle (u64 server_sh)
 {
-  return (((u64) client_wrk_index << 56) | server_sh);
+  return server_sh | SEGMENT_HANDLE_CT_CLIENT;
+}
+
+/*
+ * Key of the custom segments a segment manager has for a client app worker. Segment managers belong
+ * to one app worker, the server's, so that and the client worker identify the pair
+ */
+static inline u64
+sm_custom_segs_ctx_key (u32 sm_index, u32 client_wrk_index)
+{
+  return (u64) sm_index << 32 | client_wrk_index;
+}
+
+/*
+ * Sides of a cut-through segment that have no sessions left are flagged detached. Once both are,
+ * the segment and, if it has no other segments, its context are removed and the apps are told.
+ * Called once per side, by the thread that dropped its count to 0, as counts at 0 are not counted
+ * up again.
+ */
+static void
+sm_custom_segment_unused (segment_manager_t *sm, u32 seg_index, u32 seg_ctx_index, u32 ct_seg_index,
+			  u8 client_unused, u8 server_unused)
+{
+  custom_segments_ctx_t *seg_ctx;
+  custom_segment_t *ct_seg;
+  app_worker_t *app_wrk;
+
+  clib_rwlock_writer_lock (&smm->custom_segs_lock);
+
+  seg_ctx = pool_elt_at_index (smm->custom_seg_ctxs, seg_ctx_index);
+  ct_seg = pool_elt_at_index (seg_ctx->segments, ct_seg_index);
+
+  if (client_unused)
+    {
+      ASSERT (!ct_seg->client_n_sessions && !(ct_seg->flags & CUSTOM_SEGMENT_F_CLIENT_DETACHED));
+      ct_seg->flags |= CUSTOM_SEGMENT_F_CLIENT_DETACHED;
+    }
+  if (server_unused)
+    {
+      ASSERT (!ct_seg->server_n_sessions && !(ct_seg->flags & CUSTOM_SEGMENT_F_SERVER_DETACHED));
+      ct_seg->flags |= CUSTOM_SEGMENT_F_SERVER_DETACHED;
+    }
+
+  if (!(ct_seg->flags & CUSTOM_SEGMENT_F_CLIENT_DETACHED) ||
+      !(ct_seg->flags & CUSTOM_SEGMENT_F_SERVER_DETACHED))
+    goto done;
+
+  /*
+   * Remove segment context because both client and server detached.
+   * Save client_wrk before potentially freeing seg_ctx.
+   */
+  u32 client_wrk = seg_ctx->client_wrk;
+
+  pool_put_index (seg_ctx->segments, ct_seg_index);
+
+  /*
+   * No more segment indices left, remove the segments context
+   */
+  if (!pool_elts (seg_ctx->segments))
+    {
+      hash_unset (smm->custom_segs_ctxs_table,
+		  sm_custom_segs_ctx_key (seg_ctx->sm_index, client_wrk));
+      pool_free (seg_ctx->segments);
+      pool_put_index (smm->custom_seg_ctxs, seg_ctx_index);
+    }
+
+  /*
+   * Segment to be removed so notify both apps
+   */
+
+  app_wrk = app_worker_get_if_valid (client_wrk);
+  /* Determine if client app still needs notification, i.e., if it is
+   * still attached. If client detached and this is the last ct session
+   * on this segment, then its connects segment manager should also be
+   * detached, so do not send notification */
+  if (app_wrk)
+    {
+      segment_manager_t *csm;
+      fifo_segment_t *fs;
+      u64 segment_handle;
+
+      fs = segment_manager_get_segment_w_lock (sm, seg_index);
+      segment_handle = segment_manager_segment_handle (sm, fs);
+      segment_manager_segment_reader_unlock (sm);
+      csm = app_worker_get_connect_segment_manager (app_wrk);
+      if (!segment_manager_app_detached (csm))
+	app_worker_del_segment_notify (app_wrk, ct_client_seg_handle (segment_handle));
+    }
+
+  /* Notify server app and free segment */
+  segment_manager_lock_and_del_segment (sm, seg_index);
+
+  /* Cleanup segment manager if needed. If server detaches there's a chance
+   * the client's sessions will hold up segment removal */
+  if (segment_manager_app_detached (sm) && !segment_manager_has_fifos (sm))
+    segment_manager_free_safe (sm);
+
+done:
+
+  clib_rwlock_writer_unlock (&smm->custom_segs_lock);
 }
 
 void
@@ -1307,7 +1432,6 @@ segment_manager_dealloc_fifos_ct (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo, u32 
 {
   custom_segments_ctx_t *seg_ctx;
   segment_manager_t *sm;
-  app_worker_t *app_wrk;
   custom_segment_t *ct_seg;
   fifo_segment_t *fs;
   u32 seg_index;
@@ -1320,9 +1444,10 @@ segment_manager_dealloc_fifos_ct (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo, u32 
    * Cleanup fifos
    */
 
-  if (!(sm = segment_manager_get_if_valid (rx_fifo->segment_manager)))
+  if (!(sm =
+	  segment_manager_get_if_valid (segment_manager_handle_sm_index (rx_fifo->segment_handle))))
     return;
-  seg_index = rx_fifo->segment_index;
+  seg_index = segment_manager_handle_segment_index (rx_fifo->segment_handle);
 
   fs = segment_manager_get_segment_w_lock (sm, seg_index);
   ASSERT ((fifo_segment_flags (fs) & FIFO_SEGMENT_F_CUSTOM_USE) ==
@@ -1377,80 +1502,43 @@ segment_manager_dealloc_fifos_ct (svm_fifo_t *rx_fifo, svm_fifo_t *tx_fifo, u32 
   if (cnt)
     return;
 
-  /*
-   * Grab exclusive lock and update flags unless some other thread
-   * added more sessions
-   */
-  clib_rwlock_writer_lock (&smm->custom_segs_lock);
+  sm_custom_segment_unused (sm, seg_index, seg_ctx_index, ct_seg_index, is_client, !is_client);
+}
 
-  if (is_client)
+/* Count up a cut-through segment side's sessions unless it has none left */
+static inline int
+sm_custom_segment_cnt_try_get (u32 *cnt)
+{
+  u32 old = clib_atomic_load_relax_n (cnt);
+
+  do
     {
-      cnt = ct_seg->client_n_sessions;
-      if (cnt)
-	goto done;
-      ct_seg->flags |= CUSTOM_SEGMENT_F_CLIENT_DETACHED;
+      if (!old)
+	return 0;
     }
-  else
-    {
-      cnt = ct_seg->server_n_sessions;
-      if (cnt)
-	goto done;
-      ct_seg->flags |= CUSTOM_SEGMENT_F_SERVER_DETACHED;
-    }
+  while (!__atomic_compare_exchange_n (cnt, &old, old + 1, 1 /* weak */, __ATOMIC_RELAXED,
+				       __ATOMIC_RELAXED));
 
-  if (!(ct_seg->flags & CUSTOM_SEGMENT_F_CLIENT_DETACHED) ||
-      !(ct_seg->flags & CUSTOM_SEGMENT_F_SERVER_DETACHED))
-    goto done;
+  return 1;
+}
 
-  /*
-   * Remove segment context because both client and server detached.
-   * Save client_wrk before potentially freeing seg_ctx.
-   */
-  u32 client_wrk = seg_ctx->client_wrk;
+/*
+ * Count a new session on both sides of a cut-through segment, unless a side has none left. A side
+ * whose count dropped to 0 is about to be flagged detached, and counting it up again would let a
+ * second thread see it drop to 0 and free the segment again. If undoing the server count drops it
+ * to 0, the caller must report the server side unused.
+ */
+static int
+sm_custom_segment_try_get (custom_segment_t *ct_seg, u8 *server_unused)
+{
+  if (!sm_custom_segment_cnt_try_get (&ct_seg->server_n_sessions))
+    return 0;
 
-  pool_put_index (seg_ctx->segments, ct_seg_index);
+  if (sm_custom_segment_cnt_try_get (&ct_seg->client_n_sessions))
+    return 1;
 
-  /*
-   * No more segment indices left, remove the segments context
-   */
-  if (!pool_elts (seg_ctx->segments))
-    {
-      u64 table_handle = client_wrk << 16 | seg_ctx->server_wrk;
-      table_handle = (u64) seg_ctx->sm_index << 32 | table_handle;
-      hash_unset (smm->custom_segs_ctxs_table, table_handle);
-      pool_free (seg_ctx->segments);
-      pool_put_index (smm->custom_seg_ctxs, seg_ctx_index);
-    }
-
-  /*
-   * Segment to be removed so notify both apps
-   */
-
-  app_wrk = app_worker_get_if_valid (client_wrk);
-  /* Determine if client app still needs notification, i.e., if it is
-   * still attached. If client detached and this is the last ct session
-   * on this segment, then its connects segment manager should also be
-   * detached, so do not send notification */
-  if (app_wrk)
-    {
-      segment_manager_t *csm;
-      u64 segment_handle = segment_manager_segment_handle (sm, fs);
-      csm = app_worker_get_connect_segment_manager (app_wrk);
-      if (!segment_manager_app_detached (csm))
-	app_worker_del_segment_notify (app_wrk, ct_client_seg_handle (segment_handle, client_wrk));
-    }
-
-  /* Notify server app and free segment */
-  segment_manager_lock_and_del_segment (sm, seg_index);
-
-  /* Cleanup segment manager if needed. If server detaches there's a chance
-   * the client's sessions will hold up segment removal */
-  if (segment_manager_app_detached (sm) && !segment_manager_has_fifos (sm))
-    segment_manager_free_safe (sm);
-
-done:
-
-  clib_rwlock_writer_unlock (&smm->custom_segs_lock);
+  *server_unused = !__atomic_sub_fetch (&ct_seg->server_n_sessions, 1, __ATOMIC_RELAXED);
+  return 0;
 }
 
 static inline custom_segment_t *
@@ -1465,10 +1553,15 @@ sm_lookup_free_custom_segment (segment_manager_t *sm, u32 seg_ctx_index)
   seg_ctx = pool_elt_at_index (smm->custom_seg_ctxs, seg_ctx_index);
   max_free_bytes = seg_ctx->fifo_pair_bytes;
 
+  /* Other workers can add segments for regular sessions and grow the segments pool */
+  segment_manager_segment_reader_lock (sm);
+
   pool_foreach (ct_seg, seg_ctx->segments)
     {
-      /* Client or server has detached so segment cannot be used */
-      if (ct_seg->flags & (CUSTOM_SEGMENT_F_CLIENT_DETACHED | CUSTOM_SEGMENT_F_SERVER_DETACHED))
+      /* Client or server has detached, or will once its count at 0 is seen, so segment cannot be
+       * used */
+      if ((ct_seg->flags & (CUSTOM_SEGMENT_F_CLIENT_DETACHED | CUSTOM_SEGMENT_F_SERVER_DETACHED)) ||
+	  !ct_seg->client_n_sessions || !ct_seg->server_n_sessions)
 	continue;
       fs = segment_manager_get_segment (sm, ct_seg->segment_index);
       free_bytes = fifo_segment_available_bytes (fs);
@@ -1481,22 +1574,29 @@ sm_lookup_free_custom_segment (segment_manager_t *sm, u32 seg_ctx_index)
 	}
     }
 
+  segment_manager_segment_reader_unlock (sm);
+
   return res;
 }
 
+static inline u64
+sm_custom_segment_size (segment_manager_props_t *props)
+{
+  return clib_max (props->segment_size, 128 << 20);
+}
+
 static custom_segment_t *
-sm_custom_alloc_segment (app_worker_t *server_wrk, u64 table_handle,
-			 segment_manager_t *sm, u32 client_wrk_index)
+sm_custom_alloc_segment (app_worker_t *server_wrk, u64 table_handle, segment_manager_t *sm,
+			 u32 client_wrk_index, u8 force_new, u8 *is_new)
 {
   u32 seg_ctx_index = ~0, sm_index, pair_bytes;
-  u64 seg_size, seg_handle, client_seg_handle;
   segment_manager_props_t *props;
   const u32 margin = 16 << 10;
   custom_segments_ctx_t *seg_ctx;
   application_t *server;
-  app_worker_t *client_wrk;
   custom_segment_t *ct_seg;
   uword *spp;
+  u64 seg_size;
   int fs_index;
 
   server = application_get (server_wrk->app_index);
@@ -1512,16 +1612,15 @@ sm_custom_alloc_segment (app_worker_t *server_wrk, u64 table_handle,
   if (spp)
     {
       seg_ctx_index = *spp;
-      ct_seg = sm_lookup_free_custom_segment (sm, seg_ctx_index);
-      if (ct_seg)
+      /* Callers that could not allocate in a found segment ask for a new one */
+      if (!force_new && (ct_seg = sm_lookup_free_custom_segment (sm, seg_ctx_index)))
 	return ct_seg;
     }
 
   /*
-   * No segment, try to alloc one and notify the server and the client.
-   * Make sure the segment is not used for other fifos
+   * No segment, try to alloc one. Make sure the segment is not used for other fifos
    */
-  seg_size = clib_max (props->segment_size, 128 << 20);
+  seg_size = sm_custom_segment_size (props);
   fs_index =
     segment_manager_add_segment2 (sm, seg_size, FIFO_SEGMENT_F_CUSTOM_USE);
   if (fs_index < 0)
@@ -1548,19 +1647,54 @@ sm_custom_alloc_segment (app_worker_t *server_wrk, u64 table_handle,
   ct_seg->client_n_sessions = 0;
   ct_seg->custom_seg_index = ct_seg - seg_ctx->segments;
   ct_seg->seg_ctx_index = seg_ctx_index;
+  *is_new = 1;
 
-  /* New segment, notify the server and client */
-  seg_handle = segment_manager_make_segment_handle (sm_index, fs_index);
+  return ct_seg;
+}
+
+/* Tell the server and the client about a new segment */
+static void
+sm_custom_segment_notify (app_worker_t *server_wrk, segment_manager_t *sm, u32 fs_index,
+			  u32 client_wrk_index)
+{
+  u64 seg_handle, client_seg_handle;
+  app_worker_t *client_wrk;
+  fifo_segment_t *fs;
+
+  fs = segment_manager_get_segment_w_lock (sm, fs_index);
+  seg_handle = segment_manager_segment_handle (sm, fs);
+  segment_manager_segment_reader_unlock (sm);
   app_worker_add_segment_notify (server_wrk, seg_handle);
 
   client_wrk = app_worker_get (client_wrk_index);
-  /* Make sure client workers do not have overlapping segment handles.
-   * Ideally, we should attach fs to client worker segment manager and
-   * create a new handle but that's not currently possible. */
-  client_seg_handle = ct_client_seg_handle (seg_handle, client_wrk_index);
+  client_seg_handle = ct_client_seg_handle (seg_handle);
   app_worker_add_segment_notify (client_wrk, client_seg_handle);
+}
 
-  return ct_seg;
+/* Remove a new segment the apps were not told about, and its context if it has no other segments.
+ * Called with the custom segments writer lock held */
+static void
+sm_custom_segment_discard (segment_manager_t *sm, u64 table_handle, u32 seg_ctx_index,
+			   u32 ct_seg_index)
+{
+  custom_segments_ctx_t *seg_ctx;
+  custom_segment_t *ct_seg;
+  u32 fs_index;
+
+  seg_ctx = pool_elt_at_index (smm->custom_seg_ctxs, seg_ctx_index);
+  ct_seg = pool_elt_at_index (seg_ctx->segments, ct_seg_index);
+  fs_index = ct_seg->segment_index;
+  pool_put_index (seg_ctx->segments, ct_seg_index);
+  if (!pool_elts (seg_ctx->segments))
+    {
+      hash_unset (smm->custom_segs_ctxs_table, table_handle);
+      pool_free (seg_ctx->segments);
+      pool_put_index (smm->custom_seg_ctxs, seg_ctx_index);
+    }
+
+  clib_rwlock_writer_lock (&sm->segments_rwlock);
+  sm_segment_free (sm, segment_manager_get_segment (sm, fs_index));
+  clib_rwlock_writer_unlock (&sm->segments_rwlock);
 }
 
 int
@@ -1579,7 +1713,9 @@ segment_manager_alloc_session_fifos_ct (session_t *s, segment_manager_t *sm,
   uword *spp;
   int rv;
   app_worker_t *server_wrk = app_worker_get (s->app_wrk_index);
+  u32 unused_seg[3]; /* segment, context and ct segment indices */
   ct_connection_t *sct, *cct;
+  u8 is_new = 0, server_unused = 0, force_new = 0;
 
   sct = ct_connection_get (s->connection_index, thread_index);
   ASSERT (sct != 0);
@@ -1604,8 +1740,8 @@ segment_manager_alloc_session_fifos_ct (session_t *s, segment_manager_t *sm,
   server = application_get (server_wrk->app_index);
   props = application_segment_manager_properties (server);
 
-  table_handle = sct->client_wrk << 16 | server_wrk->wrk_index;
-  table_handle = (u64) sm_index << 32 | table_handle;
+  ASSERT (sm->app_wrk_index == server_wrk->wrk_index);
+  table_handle = sm_custom_segs_ctx_key (sm_index, sct->client_wrk);
 
   /*
    * Check if we already have a segment that can hold the fifos
@@ -1617,33 +1753,45 @@ segment_manager_alloc_session_fifos_ct (session_t *s, segment_manager_t *sm,
   if (spp)
     {
       ct_seg = sm_lookup_free_custom_segment (sm, *spp);
-      if (ct_seg)
+      if (ct_seg && sm_custom_segment_try_get (ct_seg, &server_unused))
 	{
 	  sct->seg_ctx_index = ct_seg->seg_ctx_index;
 	  sct->ct_seg_index = ct_seg->custom_seg_index;
 	  fs_index = ct_seg->segment_index;
-	  ct_seg->flags &= ~(CUSTOM_SEGMENT_F_SERVER_DETACHED |
-			     CUSTOM_SEGMENT_F_CLIENT_DETACHED);
-	  __atomic_add_fetch (&ct_seg->server_n_sessions, 1, __ATOMIC_RELAXED);
-	  __atomic_add_fetch (&ct_seg->client_n_sessions, 1, __ATOMIC_RELAXED);
+	}
+      else if (server_unused)
+	{
+	  unused_seg[0] = ct_seg->segment_index;
+	  unused_seg[1] = ct_seg->seg_ctx_index;
+	  unused_seg[2] = ct_seg->custom_seg_index;
 	}
     }
 
   clib_rwlock_reader_unlock (&smm->custom_segs_lock);
 
+  /* Sessions that closed meanwhile left the server side unused */
+  if (server_unused)
+    sm_custom_segment_unused (sm, unused_seg[0], unused_seg[1], unused_seg[2], 0 /* client */,
+			      1 /* server */);
+
   /*
    * If not, grab exclusive lock and allocate segment
    */
+alloc_segment:
   if (fs_index == ~0)
     {
+      /* Don't add a segment for fifos that can't fit in it */
+      if ((u64) props->rx_fifo_size + props->tx_fifo_size > sm_custom_segment_size (props))
+	return SESSION_E_SEG_NO_SPACE;
+
       clib_rwlock_writer_lock (&smm->custom_segs_lock);
 
-      ct_seg = sm_custom_alloc_segment (server_wrk, table_handle, sm,
-					sct->client_wrk);
+      ct_seg =
+	sm_custom_alloc_segment (server_wrk, table_handle, sm, sct->client_wrk, force_new, &is_new);
       if (!ct_seg)
 	{
 	  clib_rwlock_writer_unlock (&smm->custom_segs_lock);
-	  return -1;
+	  return SESSION_E_SEG_CREATE;
 	}
 
       sct->seg_ctx_index = ct_seg->seg_ctx_index;
@@ -1652,33 +1800,67 @@ segment_manager_alloc_session_fifos_ct (session_t *s, segment_manager_t *sm,
       ct_seg->client_n_sessions += 1;
       fs_index = ct_seg->segment_index;
 
+      /* Allocate the first fifos of a new segment before the apps are told about it, so a segment
+       * that can't hold them is discarded with its context. Other threads can't find it meanwhile
+       */
+      if (is_new)
+	{
+	  fs = segment_manager_get_segment_w_lock (sm, fs_index);
+	  rv = segment_manager_try_alloc_fifos (fs, thread_index, props->rx_fifo_size,
+						props->tx_fifo_size, rx_fifo, tx_fifo);
+	  segment_manager_segment_reader_unlock (sm);
+	  if (rv)
+	    {
+	      sm_custom_segment_discard (sm, table_handle, sct->seg_ctx_index, sct->ct_seg_index);
+	      clib_rwlock_writer_unlock (&smm->custom_segs_lock);
+	      return rv;
+	    }
+	  sm_custom_segment_notify (server_wrk, sm, fs_index, sct->client_wrk);
+	}
+
       clib_rwlock_writer_unlock (&smm->custom_segs_lock);
     }
 
   /*
-   * Allocate and initialize the fifos
+   * Allocate and initialize the fifos, unless done already for a new segment
    */
-  fs = segment_manager_get_segment_w_lock (sm, fs_index);
-  rv = segment_manager_try_alloc_fifos (fs, thread_index, props->rx_fifo_size,
-					props->tx_fifo_size, rx_fifo, tx_fifo);
-  if (rv)
+  if (!is_new)
     {
+      fs = segment_manager_get_segment_w_lock (sm, fs_index);
+      rv = segment_manager_try_alloc_fifos (fs, thread_index, props->rx_fifo_size,
+					    props->tx_fifo_size, rx_fifo, tx_fifo);
       segment_manager_segment_reader_unlock (sm);
+      if (rv)
+	{
+	  int server_cnt, client_cnt;
 
-      clib_rwlock_reader_lock (&smm->custom_segs_lock);
+	  clib_rwlock_reader_lock (&smm->custom_segs_lock);
 
-      seg_ctx = pool_elt_at_index (smm->custom_seg_ctxs, sct->seg_ctx_index);
-      ct_seg = pool_elt_at_index (seg_ctx->segments, sct->ct_seg_index);
-      __atomic_sub_fetch (&ct_seg->server_n_sessions, 1, __ATOMIC_RELAXED);
-      __atomic_sub_fetch (&ct_seg->client_n_sessions, 1, __ATOMIC_RELAXED);
+	  seg_ctx = pool_elt_at_index (smm->custom_seg_ctxs, sct->seg_ctx_index);
+	  ct_seg = pool_elt_at_index (seg_ctx->segments, sct->ct_seg_index);
+	  server_cnt = __atomic_sub_fetch (&ct_seg->server_n_sessions, 1, __ATOMIC_RELAXED);
+	  client_cnt = __atomic_sub_fetch (&ct_seg->client_n_sessions, 1, __ATOMIC_RELAXED);
 
-      clib_rwlock_reader_unlock (&smm->custom_segs_lock);
+	  clib_rwlock_reader_unlock (&smm->custom_segs_lock);
 
-      return rv;
+	  /* Sessions that closed meanwhile left the segment unused */
+	  if (!server_cnt || !client_cnt)
+	    sm_custom_segment_unused (sm, fs_index, sct->seg_ctx_index, sct->ct_seg_index,
+				      !client_cnt, !server_cnt);
+
+	  /* Free bytes the lookup saw may be cached by other threads' slices, which this thread
+	   * can't use, so try a new segment once */
+	  if (!force_new)
+	    {
+	      force_new = 1;
+	      fs_index = ~0;
+	      goto alloc_segment;
+	    }
+	  return rv;
+	}
     }
 
-  seg_handle = segment_manager_segment_handle (sm, fs);
-  segment_manager_segment_reader_unlock (sm);
+  seg_handle = (*rx_fifo)->segment_handle;
 
   sct->segment_handle = seg_handle;
   sct->server_wrk = s->app_wrk_index;
@@ -1694,8 +1876,7 @@ segment_manager_alloc_session_fifos_ct (session_t *s, segment_manager_t *sm,
   cct->client_tx_fifo = *rx_fifo;
   cct->client_rx_fifo->refcnt++;
   cct->client_tx_fifo->refcnt++;
-  cct->segment_handle =
-    ct_client_seg_handle (sct->segment_handle, cct->client_wrk);
+  cct->segment_handle = ct_client_seg_handle (sct->segment_handle);
 
   return 0;
 }

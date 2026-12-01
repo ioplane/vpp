@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017 Cisco and/or its affiliates.
+ * Copyright (c) 2017-2026 Cisco and/or its affiliates.
  */
 
 #include <stdlib.h>
@@ -16,17 +16,17 @@
 #include <vppinfra/pool.h>
 #include <vlib/vlib.h>
 #include <vlibapi/api_common.h>
-#include <vlibmemory/memory_client.h>
-#include <vlibmemory/memory_api.h>
-#include <vlibmemory/api.h>
+#include <vlibapi/memory_client.h>
+#include <vlib/api/api.h>
+#include <vlibapi/socket_client.h>
 
 #include <vapi/memclnt.api.vapi.h>
 #include <vapi/vlib.api.vapi.h>
 
-#include <vlibmemory/vl_memory_msg_enum.h>
+#include <vlibapi/vl_memory_msg_enum.h>
 
 #define vl_typedefs /* define message structures */
-#include <vlibmemory/vl_memory_api_h.h>
+#include <vlibapi/vl_memory_api_h.h>
 #undef vl_typedefs
 
 /* we need to use control pings for some stuff and because we're forced to put
@@ -86,6 +86,9 @@ struct vapi_ctx_s
   bool handle_keepalives;
   pthread_mutex_t requests_mutex;
   bool use_uds;
+  /* the api socket is the control channel of the memfd api region */
+  bool memfd_attached;
+  socket_client_main_t scm;
 
   svm_queue_t *vl_input_queue;
   clib_socket_t client_socket;
@@ -601,8 +604,7 @@ vapi_memclnt_create_v2_reply_t_handler (vapi_ctx_t ctx,
 }
 
 static void
-vapi_sockclnt_create_reply_t_handler (vapi_ctx_t ctx,
-				      vl_api_sockclnt_create_reply_t *mp)
+vapi_sockclnt_create_reply_t_handler (vapi_ctx_t ctx, vl_api_sockclnt_create_reply_t *mp)
 {
   int i;
   u8 *name_and_crc;
@@ -932,14 +934,20 @@ vapi_sock_client_disconnect (vapi_ctx_t ctx)
   return VAPI_OK;
 }
 
+static vapi_error_e vapi_memfd_client_detach (vapi_ctx_t ctx);
+
 int
 vapi_client_disconnect (vapi_ctx_t ctx)
 {
+  int rv;
+
   if (ctx->use_uds)
     {
       return vapi_sock_client_disconnect (ctx);
     }
-  return vapi_shm_client_disconnect (ctx);
+  rv = vapi_shm_client_disconnect (ctx);
+  vapi_memfd_client_detach (ctx);
+  return rv;
 }
 
 u32
@@ -956,10 +964,82 @@ vapi_api_get_msg_index (vapi_ctx_t ctx, u8 *name_and_crc)
   return ~0;
 }
 
+static vapi_error_e
+vapi_memfd_client_detach (vapi_ctx_t ctx)
+{
+  if (ctx->memfd_attached)
+    {
+      vl_socket_client_disconnect2 (&ctx->scm);
+      ctx->memfd_attached = false;
+    }
+  return VAPI_OK;
+}
+
+/*
+ * The api socket is only used to get the memfd region, the messages
+ * are exchanged through the queues in it.
+ */
+static vapi_error_e
+vapi_memfd_client_connect (vapi_ctx_t ctx, const char *path, const char *name,
+			   int response_queue_size, bool handle_keepalives)
+{
+  if (name == 0)
+    return VAPI_EINVAL;
+
+  ctx->my_client_index = ~0;
+
+  if (vl_socket_client_connect2 (&ctx->scm, (char *) (path ? path : API_SOCKET_FILE), (char *) name,
+				 0))
+    return VAPI_ECON_FAIL;
+  ctx->memfd_attached = true;
+
+  if (vl_socket_client_map_shm2 (&ctx->scm))
+    {
+      vapi_memfd_client_detach (ctx);
+      return VAPI_ECON_FAIL;
+    }
+
+  if (vapi_shm_client_connect (ctx, name, 0, response_queue_size, handle_keepalives) < 0)
+    {
+      vapi_memfd_client_detach (ctx);
+      return VAPI_ECON_FAIL;
+    }
+
+  return VAPI_OK;
+}
+
+/*
+ * Newly allocated slots must read as VAPI_INVALID_MSG_ID for unknown
+ * vl_msg_ids; realloc() leaves garbage in them.
+ */
+static vapi_error_e
+vapi_grow_vl_msg_id_table (vapi_ctx_t ctx, u16 vl_msg_id)
+{
+  size_t first_new;
+  vapi_msg_id_t *tmp;
+
+  if (ctx->vl_msg_id_to_vapi_msg_t && vl_msg_id <= ctx->vl_msg_id_max)
+    {
+      return VAPI_OK;
+    }
+
+  first_new = ctx->vl_msg_id_to_vapi_msg_t ? ctx->vl_msg_id_max + 1 : 0;
+  tmp = realloc (ctx->vl_msg_id_to_vapi_msg_t,
+		 sizeof (*ctx->vl_msg_id_to_vapi_msg_t) * (vl_msg_id + 1));
+  if (!tmp)
+    {
+      return VAPI_ENOMEM;
+    }
+  clib_memset (tmp + first_new, ~0, (vl_msg_id + 1 - first_new) * sizeof (*tmp));
+  ctx->vl_msg_id_to_vapi_msg_t = tmp;
+  ctx->vl_msg_id_max = vl_msg_id;
+  return VAPI_OK;
+}
+
 vapi_error_e
-vapi_connect_ex (vapi_ctx_t ctx, const char *name, const char *path,
-		 int max_outstanding_requests, int response_queue_size,
-		 vapi_mode_e mode, bool handle_keepalives, bool use_uds)
+vapi_connect_ex (vapi_ctx_t ctx, const char *name, const char *path, int max_outstanding_requests,
+		 int response_queue_size, vapi_mode_e mode, bool handle_keepalives,
+		 bool use_socket_only)
 {
   int rv;
 
@@ -979,37 +1059,17 @@ vapi_connect_ex (vapi_ctx_t ctx, const char *name, const char *path,
   clib_memset (ctx->requests, 0, size);
   /* coverity[MISSING_LOCK] - 177211 requests_mutex is not needed here */
   ctx->requests_start = ctx->requests_count = 0;
-  ctx->use_uds = use_uds;
+  ctx->use_uds = use_socket_only;
 
-  if (use_uds)
+  if (use_socket_only)
     {
       if (vapi_sock_client_connect (ctx, (char *) path, name) != VAPI_OK)
-	{
-	  return VAPI_ECON_FAIL;
-	}
+	return VAPI_ECON_FAIL;
     }
-  else
+  else if (vapi_memfd_client_connect (ctx, path, name, response_queue_size, handle_keepalives) !=
+	   VAPI_OK)
     {
-      if (path)
-	{
-	  VAPI_DBG ("set memory root path `%s'", path);
-	  vl_set_memory_root_path ((char *) path);
-	}
-      static char api_map[] = "/vpe-api";
-      VAPI_DBG ("client api map `%s'", api_map);
-      if ((rv = vl_map_shmem (api_map, 0 /* is_vlib */)) < 0)
-	{
-	  return VAPI_EMAP_FAIL;
-	}
-      VAPI_DBG ("connect client `%s'", name);
-      if (VAPI_OK != vapi_shm_client_connect (ctx, (char *) name, 0, response_queue_size, true))
-	{
-	  vl_client_api_unmap ();
-	  return VAPI_ECON_FAIL;
-	}
-#if VAPI_DEBUG_CONNECT
-  VAPI_DBG ("start probing messages");
-#endif
+      return VAPI_ECON_FAIL;
     }
 
   int i;
@@ -1029,18 +1089,10 @@ vapi_connect_ex (vapi_ctx_t ctx, const char *name, const char *path,
 	      rv = VAPI_EINVAL;
 	      goto fail;
 	    }
-	  if (id > ctx->vl_msg_id_max)
+	  rv = vapi_grow_vl_msg_id_table (ctx, id);
+	  if (VAPI_OK != rv)
 	    {
-	      vapi_msg_id_t *tmp =
-		realloc (ctx->vl_msg_id_to_vapi_msg_t,
-			 sizeof (*ctx->vl_msg_id_to_vapi_msg_t) * (id + 1));
-	      if (!tmp)
-		{
-		  rv = VAPI_ENOMEM;
-		  goto fail;
-		}
-	      ctx->vl_msg_id_to_vapi_msg_t = tmp;
-	      ctx->vl_msg_id_max = id;
+	      goto fail;
 	    }
 	  ctx->vl_msg_id_to_vapi_msg_t[id] = m->id;
 	  ctx->vapi_msg_id_t_to_vl_msg_id[m->id] = id;
@@ -1079,17 +1131,16 @@ vapi_connect_ex (vapi_ctx_t ctx, const char *name, const char *path,
   return VAPI_OK;
 fail:
   vapi_client_disconnect (ctx);
-  vl_client_api_unmap ();
   return rv;
 }
 
 vapi_error_e
-vapi_connect (vapi_ctx_t ctx, const char *name, const char *chroot_prefix,
-	      int max_outstanding_requests, int response_queue_size,
-	      vapi_mode_e mode, bool handle_keepalives)
+vapi_connect (vapi_ctx_t ctx, const char *name, const char *socket_path,
+	      int max_outstanding_requests, int response_queue_size, vapi_mode_e mode,
+	      bool handle_keepalives)
 {
-  return vapi_connect_ex (ctx, name, chroot_prefix, max_outstanding_requests,
-			  response_queue_size, mode, handle_keepalives, false);
+  return vapi_connect_ex (ctx, name, socket_path, max_outstanding_requests, response_queue_size,
+			  mode, handle_keepalives, false);
 }
 
 /*
@@ -1147,18 +1198,10 @@ vapi_connect_from_vpp (vapi_ctx_t ctx, const char *name,
 	      rv = VAPI_EINVAL;
 	      goto fail;
 	    }
-	  if (id > ctx->vl_msg_id_max)
+	  rv = vapi_grow_vl_msg_id_table (ctx, id);
+	  if (VAPI_OK != rv)
 	    {
-	      vapi_msg_id_t *tmp =
-		realloc (ctx->vl_msg_id_to_vapi_msg_t,
-			 sizeof (*ctx->vl_msg_id_to_vapi_msg_t) * (id + 1));
-	      if (!tmp)
-		{
-		  rv = VAPI_ENOMEM;
-		  goto fail;
-		}
-	      ctx->vl_msg_id_to_vapi_msg_t = tmp;
-	      ctx->vl_msg_id_max = id;
+	      goto fail;
 	    }
 	  ctx->vl_msg_id_to_vapi_msg_t[id] = m->id;
 	  ctx->vapi_msg_id_t_to_vl_msg_id[m->id] = id;
@@ -1301,7 +1344,6 @@ vapi_shm_disconnect (vapi_ctx_t ctx)
 fail:
   vapi_api_name_and_crc_free (ctx);
 
-  vl_client_api_unmap ();
 #if VAPI_DEBUG_ALLOC
   vapi_to_be_freed_validate ();
 #endif
@@ -1373,11 +1415,15 @@ vapi_disconnect (vapi_ctx_t ctx)
       return VAPI_EINVAL;
     }
 
+  vapi_error_e rv;
+
   if (ctx->use_uds)
     {
       return vapi_sock_disconnect (ctx);
     }
-  return vapi_shm_disconnect (ctx);
+  rv = vapi_shm_disconnect (ctx);
+  vapi_memfd_client_detach (ctx);
+  return rv;
 }
 
 vapi_error_e

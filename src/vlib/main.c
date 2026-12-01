@@ -11,6 +11,8 @@
 #include <vlib/threads.h>
 #include <vlib/file.h>
 #include <vlib/stats/stats.h>
+#include <vlibapi/api.h>
+#include <vlib/api/api.h>
 #include <vppinfra/tw_timer_1t_3w_1024sl_ov.h>
 
 #define VLIB_FRAME_MAGIC (0xabadc0ed)
@@ -98,9 +100,15 @@ vlib_frame_alloc (vlib_main_t * vm, vlib_node_runtime_t * from_node_runtime,
 vlib_frame_t *
 vlib_get_frame_to_node (vlib_main_t * vm, u32 to_node_index)
 {
-  vlib_frame_t *f = vlib_frame_alloc_to_node (vm, to_node_index,
-					      /* frame_flags */
-					      VLIB_FRAME_FREE_AFTER_DISPATCH);
+  vlib_node_t *to_node = vlib_get_node (vm, to_node_index);
+  vlib_frame_t *f;
+
+  /* nodes which keep their frames free them */
+  if (to_node->flags & VLIB_NODE_FLAG_FRAME_NO_FREE_AFTER_DISPATCH)
+    f = vlib_frame_alloc_to_node (vm, to_node_index, 0);
+  else
+    f = vlib_frame_alloc_to_node (vm, to_node_index, VLIB_FRAME_FREE_AFTER_DISPATCH);
+
   return vlib_get_frame (vm, f);
 }
 
@@ -182,8 +190,7 @@ vlib_frame_free (vlib_main_t *vm, vlib_frame_t *f)
 }
 
 static clib_error_t *
-show_frame_stats (vlib_main_t * vm,
-		  unformat_input_t * input, vlib_cli_command_t * cmd)
+show_frame_stats (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   vlib_frame_size_t *fs;
 
@@ -210,7 +217,7 @@ show_frame_stats (vlib_main_t * vm,
 VLIB_CLI_COMMAND (show_frame_stats_cli, static) = {
   .path = "show vlib frame-allocation",
   .short_help = "Show node dispatch frame statistics",
-  .function = show_frame_stats,
+  .handler = show_frame_stats,
 };
 
 /* Change ownership of enqueue rights to given next node. */
@@ -450,9 +457,11 @@ vlib_put_next_frame (vlib_main_t * vm,
 	}
 
       /* Copy trace flag from next_frame and from runtime. */
-      nf->flags |=
-	(nf->flags & VLIB_NODE_FLAG_TRACE) | (r->
-					      flags & VLIB_NODE_FLAG_TRACE);
+      nf->flags |= (nf->flags & VLIB_NODE_FLAG_TRACE) | (r->flags & VLIB_NODE_FLAG_TRACE);
+
+      /* Preserve tracing for each pending frame sharing this next frame. */
+      if (nf->flags & VLIB_FRAME_TRACE)
+	f->frame_flags |= VLIB_FRAME_TRACE;
 
       v0 = nf->vectors_since_last_overflow;
       v1 = v0 + n_vectors_in_frame;
@@ -590,8 +599,7 @@ vlib_process_update_stats (vlib_main_t * vm,
 }
 
 static clib_error_t *
-vlib_cli_elog_clear (vlib_main_t * vm,
-		     unformat_input_t * input, vlib_cli_command_t * cmd)
+vlib_cli_elog_clear (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   elog_reset_buffer (vlib_get_elog_main ());
   return 0;
@@ -600,29 +608,22 @@ vlib_cli_elog_clear (vlib_main_t * vm,
 VLIB_CLI_COMMAND (elog_clear_cli, static) = {
   .path = "event-logger clear",
   .short_help = "Clear the event log",
-  .function = vlib_cli_elog_clear,
+  .handler = vlib_cli_elog_clear,
 };
 
 #ifdef CLIB_UNIX
 static clib_error_t *
-elog_save_buffer (vlib_main_t * vm,
-		  unformat_input_t * input, vlib_cli_command_t * cmd)
+elog_save_buffer (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   elog_main_t *em = vlib_get_elog_main ();
-  char *file, *chroot_file;
+  char *file = (char *) format (0, "%v%c", cli_get (ctx, "filename")->str, 0), *chroot_file;
   clib_error_t *error = 0;
-
-  if (!unformat (input, "%s", &file))
-    {
-      vlib_cli_output (vm, "expected file name, got `%U'",
-		       format_unformat_error, input);
-      return 0;
-    }
 
   /* It's fairly hard to get "../oopsie" through unformat; just in case */
   if (strstr (file, "..") || strchr (file, '/'))
     {
       vlib_cli_output (vm, "illegal characters in filename '%s'", file);
+      vec_free (file);
       return 0;
     }
 
@@ -652,13 +653,13 @@ vlib_post_mortem_dump (void)
 
 VLIB_CLI_COMMAND (elog_save_cli, static) = {
   .path = "event-logger save",
-  .short_help = "event-logger save <filename> (saves log in /tmp/<filename>)",
-  .function = elog_save_buffer,
+  .short_help = "Save the event log in /tmp/<filename>",
+  .args = CLI_ARGS (CLI_VALUE ("filename", cli_type_string)),
+  .handler = elog_save_buffer,
 };
 
 static clib_error_t *
-elog_stop (vlib_main_t * vm,
-	   unformat_input_t * input, vlib_cli_command_t * cmd)
+elog_stop (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   elog_main_t *em = vlib_get_elog_main ();
 
@@ -671,12 +672,11 @@ elog_stop (vlib_main_t * vm,
 VLIB_CLI_COMMAND (elog_stop_cli, static) = {
   .path = "event-logger stop",
   .short_help = "Stop the event-logger",
-  .function = elog_stop,
+  .handler = elog_stop,
 };
 
 static clib_error_t *
-elog_restart (vlib_main_t * vm,
-	      unformat_input_t * input, vlib_cli_command_t * cmd)
+elog_restart (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   elog_main_t *em = vlib_get_elog_main ();
 
@@ -689,26 +689,19 @@ elog_restart (vlib_main_t * vm,
 VLIB_CLI_COMMAND (elog_restart_cli, static) = {
   .path = "event-logger restart",
   .short_help = "Restart the event-logger",
-  .function = elog_restart,
+  .handler = elog_restart,
 };
 
 static clib_error_t *
-elog_resize_command_fn (vlib_main_t * vm,
-			unformat_input_t * input, vlib_cli_command_t * cmd)
+elog_resize_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   elog_main_t *em = vlib_get_elog_main ();
-  u32 tmp;
 
   /* Stop the parade */
   elog_reset_buffer (em);
 
-  if (unformat (input, "%d", &tmp))
-    {
-      elog_alloc (em, tmp);
-      em->n_total_events_disable_limit = ~0;
-    }
-  else
-    return clib_error_return (0, "Must specify how many events in the ring");
+  elog_alloc (em, cli_u64 (ctx, "events", 0));
+  em->n_total_events_disable_limit = ~0;
 
   vlib_cli_output (vm, "Resized ring and restarted the event logger...");
   return 0;
@@ -716,8 +709,9 @@ elog_resize_command_fn (vlib_main_t * vm,
 
 VLIB_CLI_COMMAND (elog_resize_cli, static) = {
   .path = "event-logger resize",
-  .short_help = "event-logger resize <nnn>",
-  .function = elog_resize_command_fn,
+  .short_help = "Resize the event log",
+  .args = CLI_ARGS (CLI_VALUE ("events", cli_type_u32, .help = "number of events in the ring")),
+  .handler = elog_resize_command_fn,
 };
 
 #endif /* CLIB_UNIX */
@@ -734,10 +728,8 @@ elog_show_buffer_internal (vlib_main_t * vm, u32 n_events_to_show)
     * vm->clib_time.seconds_per_clock;
 
   es = elog_peek_events (em);
-  vlib_cli_output (vm, "%d of %d events in buffer, logger %s", vec_len (es),
-		   em->event_ring_size,
-		   em->n_total_events < em->n_total_events_disable_limit ?
-		   "running" : "stopped");
+  vlib_cli_output (vm, "%d of %wd events in buffer, logger %s", vec_len (es), em->event_ring_size,
+		   em->n_total_events < em->n_total_events_disable_limit ? "running" : "stopped");
   vec_foreach (e, es)
   {
     vlib_cli_output (vm, "%18.9f: %U",
@@ -751,22 +743,15 @@ elog_show_buffer_internal (vlib_main_t * vm, u32 n_events_to_show)
 }
 
 static clib_error_t *
-elog_show_buffer (vlib_main_t * vm,
-		  unformat_input_t * input, vlib_cli_command_t * cmd)
+elog_show_buffer (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  u32 n_events_to_show;
+  u32 n_events_to_show = 250;
   clib_error_t *error = 0;
 
-  n_events_to_show = 250;
-  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (input, "%d", &n_events_to_show))
-	;
-      else if (unformat (input, "all"))
-	n_events_to_show = ~0;
-      else
-	return unformat_parse_error (input);
-    }
+  if (cli_flag (ctx, "all"))
+    n_events_to_show = ~0;
+  else if (cli_flag (ctx, "events"))
+    n_events_to_show = cli_u64 (ctx, "events", 0);
   elog_show_buffer_internal (vm, n_events_to_show);
   return error;
 }
@@ -774,7 +759,10 @@ elog_show_buffer (vlib_main_t * vm,
 VLIB_CLI_COMMAND (elog_show_cli, static) = {
   .path = "show event-logger",
   .short_help = "Show event logger info",
-  .function = elog_show_buffer,
+  .args = CLI_ARGS (CLI_ONEOF ("count", CLI_F_OPTIONAL, CLI_FLAG ("all", .help = "all events"),
+			       CLI_VALUE ("events", cli_type_u32,
+					  .help = "number of events, default 250"))),
+  .handler = elog_show_buffer,
 };
 
 void
@@ -847,9 +835,9 @@ dispatch_node (vlib_main_t *vm, vlib_node_runtime_t *node,
       ASSERT (n->type == type);
     }
 
-  if (attr.can_be_disabled == 0 && node->state == VLIB_NODE_STATE_DISABLED)
+  if (node->state == VLIB_NODE_STATE_DISABLED)
     {
-      ASSERT (0); /* disabled node should not be dispatched */
+      ASSERT (attr.can_be_disabled);
       return last_time_stamp;
     }
 
@@ -1048,12 +1036,13 @@ dispatch_pending_node (vlib_main_t * vm, uword pending_frame_index,
   ASSERT (f->frame_flags & VLIB_FRAME_PENDING);
   ASSERT (f->n_vectors > 0);
 
-  /* Copy trace flag from next frame to node.
-     Trace flag indicates that at least one vector in the dispatched
-     frame is traced. */
+  /* Consume this frame's trace flag; pending frames may share nf. */
   n->flags &= ~VLIB_NODE_FLAG_TRACE;
-  n->flags |= (nf->flags & VLIB_FRAME_TRACE) ? VLIB_NODE_FLAG_TRACE : 0;
+  n->flags |= (f->frame_flags & VLIB_FRAME_TRACE) ? VLIB_NODE_FLAG_TRACE : 0;
   nf->flags &= ~VLIB_FRAME_TRACE;
+
+  /* a node which keeps its frames may put the frame to another node while dispatched */
+  f->frame_flags &= ~(VLIB_FRAME_PENDING | VLIB_FRAME_NO_APPEND | VLIB_FRAME_TRACE);
 
   last_time_stamp =
     dispatch_node (vm, n, VLIB_NODE_TYPE_INTERNAL, f,
@@ -1064,8 +1053,6 @@ dispatch_pending_node (vlib_main_t * vm, uword pending_frame_index,
   vm->internal_node_last_vectors_per_main_loop =
     (f->n_vectors > vm->internal_node_last_vectors_per_main_loop) ?
     f->n_vectors : vm->internal_node_last_vectors_per_main_loop;
-
-  f->frame_flags &= ~(VLIB_FRAME_PENDING | VLIB_FRAME_NO_APPEND);
 
   /* Frame is ready to be used again, so restore it. */
   if (restore_frame != NULL)
@@ -1113,7 +1100,9 @@ dispatch_pending_node (vlib_main_t * vm, uword pending_frame_index,
     }
   else
     {
-      if (f->frame_flags & VLIB_FRAME_FREE_AFTER_DISPATCH)
+      /* a frame put to another node while dispatched is pending again and freed there */
+      if ((f->frame_flags & (VLIB_FRAME_FREE_AFTER_DISPATCH | VLIB_FRAME_PENDING)) ==
+	  VLIB_FRAME_FREE_AFTER_DISPATCH)
 	{
 	  ASSERT (!(n->flags & VLIB_NODE_FLAG_FRAME_NO_FREE_AFTER_DISPATCH));
 	  vlib_frame_free (vm, f);
@@ -1498,11 +1487,6 @@ vlib_main_or_worker_loop (vlib_main_t * vm, int is_main)
     {
       vlib_node_runtime_t *n;
 
-      if (PREDICT_FALSE (_vec_len (vm->pending_rpc_requests) > 0))
-	{
-	  if (!is_main)
-	    vlib_worker_flush_pending_rpc_requests (vm);
-	}
       if (is_main)
 	vlib_rpc_call_main_thread_process (vm);
 
@@ -1807,39 +1791,13 @@ placeholder_queue_signal_callback (vlib_main_t * vm)
 {
 }
 
-#define foreach_weak_reference_stub             \
-_(vpe_api_init)                                 \
-_(vlibmemory_init)                              \
-_(map_api_segment_init)
+#define foreach_weak_reference_stub _ (vpe_api_init)
 
 #define _(name)                                                 \
 clib_error_t *name (vlib_main_t *vm) __attribute__((weak));     \
 clib_error_t *name (vlib_main_t *vm) { return 0; }
 foreach_weak_reference_stub;
 #undef _
-
-void vl_api_set_elog_main (elog_main_t * m) __attribute__ ((weak));
-void
-vl_api_set_elog_main (elog_main_t * m)
-{
-  clib_warning ("STUB");
-}
-
-int vl_api_set_elog_trace_api_messages (int enable) __attribute__ ((weak));
-int
-vl_api_set_elog_trace_api_messages (int enable)
-{
-  clib_warning ("STUB");
-  return 0;
-}
-
-int vl_api_get_elog_trace_api_messages (void) __attribute__ ((weak));
-int
-vl_api_get_elog_trace_api_messages (void)
-{
-  clib_warning ("STUB");
-  return 0;
-}
 
 /* Main function. */
 int
@@ -1922,13 +1880,7 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
       goto done;
     }
 
-  if ((error = vlibmemory_init (vm)))
-    {
-      clib_error_report (error);
-      goto done;
-    }
-
-  if ((error = map_api_segment_init (vm)))
+  if ((error = vlib_api_server_init (vm)))
     {
       clib_error_report (error);
       goto done;
@@ -1947,11 +1899,6 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
   vec_validate (nm->process_restore_next, 10);
   vec_set_len (nm->process_restore_current, 0);
   vec_set_len (nm->process_restore_next, 0);
-
-  vec_validate (vm->pending_rpc_requests, 0);
-  vec_set_len (vm->pending_rpc_requests, 0);
-  vec_validate (vm->processing_rpc_requests, 0);
-  vec_set_len (vm->processing_rpc_requests, 0);
 
   /* Default params for the buffer allocator fault injector, if configured */
   if (VLIB_BUFFER_ALLOC_FAULT_INJECTOR > 0)
@@ -1974,7 +1921,8 @@ vlib_main (vlib_main_t * volatile vm, unformat_input_t * input)
   vm->damping_constant = exp (-1.0 / 20.0);
 
   /* Sort per-thread init functions before we start threads */
-  vlib_sort_init_exit_functions (&vgm->worker_init_function_registrations);
+  if ((error = vlib_sort_init_exit_functions (&vgm->worker_init_function_registrations)))
+    clib_error_report (error);
 
   /* Call all main loop enter functions. */
   {

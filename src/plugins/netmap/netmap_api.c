@@ -7,13 +7,12 @@
  */
 
 #include <vnet/vnet.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
 #include <vnet/interface.h>
 #include <vnet/api_errno.h>
 #include <netmap/netmap.h>
 
-#include <vnet/format_fns.h>
 #include <netmap/netmap.api_enum.h>
 #include <netmap/netmap.api_types.h>
 
@@ -40,7 +39,7 @@ vl_api_netmap_create_t_handler (vl_api_netmap_create_t * mp)
 
   vec_free (if_name);
 
-  REPLY_MACRO (VL_API_NETMAP_CREATE_REPLY);
+  REPLY_MACRO_END (VL_API_NETMAP_CREATE_REPLY);
 }
 
 static void
@@ -58,7 +57,7 @@ vl_api_netmap_delete_t_handler (vl_api_netmap_delete_t * mp)
 
   vec_free (if_name);
 
-  REPLY_MACRO (VL_API_NETMAP_DELETE_REPLY);
+  REPLY_MACRO_END (VL_API_NETMAP_DELETE_REPLY);
 }
 
 #include <netmap/netmap.api.c>

@@ -166,15 +166,15 @@ void clib_mem_free_s (void *p);
 
 /* Memory allocator which panics when it fails.
    Use macro so that clib_panic macro can expand __func__ and __LINE__. */
-#define clib_mem_alloc_aligned_no_fail(size,align)				\
-({										\
-  uword _clib_mem_alloc_size = (size);						\
-  void * _clib_mem_alloc_p;							\
-  _clib_mem_alloc_p = clib_mem_alloc_aligned (_clib_mem_alloc_size, (align));	\
-  if (! _clib_mem_alloc_p)							\
-    clib_panic ("failed to allocate %d bytes", _clib_mem_alloc_size);		\
-  _clib_mem_alloc_p;								\
-})
+#define clib_mem_alloc_aligned_no_fail(size, align)                                                \
+  ({                                                                                               \
+    uword _clib_mem_alloc_size = (size);                                                           \
+    void *_clib_mem_alloc_p;                                                                       \
+    _clib_mem_alloc_p = clib_mem_alloc_aligned (_clib_mem_alloc_size, (align));                    \
+    if (!_clib_mem_alloc_p)                                                                        \
+      clib_panic ("failed to allocate %wd bytes", _clib_mem_alloc_size);                           \
+    _clib_mem_alloc_p;                                                                             \
+  })
 
 #define clib_mem_alloc_no_fail(size) clib_mem_alloc_aligned_no_fail(size,1)
 
@@ -315,8 +315,11 @@ void *clib_mem_vm_map_stack (uword size, clib_mem_page_sz_t log2_page_size,
 void *clib_mem_vm_map_shared (void *start, uword size, int fd, uword offset,
 			      char *fmt, ...);
 int clib_mem_vm_unmap (void *base);
+/** Not thread safe, it changes header protection while walking */
 clib_mem_vm_map_hdr_t *clib_mem_vm_get_next_map_hdr (clib_mem_vm_map_hdr_t *
 						     hdr);
+/** Log2 page size of the mapping containing addr, default page size if none */
+clib_mem_page_sz_t clib_mem_vm_get_log2_page_size_at (void *addr);
 
 static_always_inline clib_mem_page_sz_t
 clib_mem_get_log2_page_size (void)

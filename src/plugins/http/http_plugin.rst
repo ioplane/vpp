@@ -11,11 +11,67 @@ Overview
 This plugin adds the HTTP protocol to VPP's Host Stack.
 As a result parsing and serializing of HTTP/1 requests or responses are available for internal VPP applications.
 
+HTTP/2 startup configuration
+----------------------------
+
+Place HTTP/2 options in the ``http2`` block inside ``http`` in ``startup.conf``.
+For example, to allow 255 concurrent streams per connection, set
+``max-concurrent-streams`` as follows.
+
+.. code-block:: text
+
+  http {
+    http2 {
+      max-concurrent-streams 255
+    }
+  }
+
+.. list-table::
+   :header-rows: 1
+
+   * - Option
+     - Default
+     - Accepted range
+     - Description
+   * - ``max-concurrent-streams``
+     - 100
+     - 1–4,294,967,295
+     - Maximum number of concurrent streams a peer can open per connection.
+   * - ``initial-window-size``
+     - 65,535 bytes
+     - 0–2,147,483,647 bytes
+     - Upper bound on the initial receive flow-control window for each stream.
+   * - ``max-frame-size``
+     - 16,384 bytes
+     - 16,384–16,777,215 bytes
+     - Maximum payload size of a received frame.
+       The payload and its 9-byte frame header must fit in the transport receive
+       FIFO, sized by ``fifo-size`` in the outer ``http`` block.
+   * - ``max-header-list-size``
+     - 16,384 bytes
+     - 0–4,294,967,295 bytes
+     - Maximum size of an incoming header list after decompression.
+   * - ``header-table-size``
+     - 4,096 bytes
+     - 4,096–65,536 bytes
+     - Maximum HPACK dynamic table size VPP advertises to the peer.
+
+VPP computes the advertised ``max-header-list-size`` as the smaller of the
+configured value and half the application's receive FIFO size. The advertised
+``initial-window-size`` is the smaller of the configured value and the FIFO
+size minus the advertised header list limit and ``sizeof(http_msg_t)``. For
+example, with a 4,096-byte receive FIFO and default settings, VPP advertises an
+initial window of 2,048-byte minus the size of ``http_msg_t``.
+
+The HPACK decoder starts with a 4,096-byte limit and applies the configured
+``header-table-size`` when the peer acknowledges the initial SETTINGS frame.
+
 Usage
 -----
 
 The plugin exposes following inline functions: ``http_validate_abs_path_syntax``, ``http_validate_query_syntax``,
-``http_percent_decode``, ``http_path_sanitize``, ``http_build_header_table``, ``http_get_header``,
+``http_path_iter_init``, ``http_path_iter_next``, ``http_percent_decode``, ``http_percent_decode_to``,
+``http_path_sanitize``, ``http_build_header_table``, ``http_get_header``,
 ``http_reset_header_table``, ``http_free_header_table``, ``http_init_headers_ctx``, ``http_add_header``,
 ``http_add_custom_header``, ``http_validate_target_syntax``, ``http_parse_authority``, ``http_serialize_authority``,
 ``http_parse_masque_host_port``, ``http_decap_udp_payload_datagram``, ``http_encap_udp_payload_datagram``,
@@ -28,7 +84,7 @@ It relies on the hoststack constructs and uses ``http_msg_data_t`` data structur
 Sending streamed bodies
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-HTTP/1 clients can stream GET, POST and PUT request bodies. Servers can stream
+HTTP/1, HTTP/2 and HTTP/3 clients can stream GET, POST and PUT request bodies. Servers can stream
 responses whose status permits a body. Set ``msg.data.type`` to
 ``HTTP_MSG_DATA_STREAMING`` and ``msg.data.body_len`` to zero. Enqueue one
 ``http_msg_t``, followed by the request target (for requests), serialized headers
@@ -36,8 +92,9 @@ and raw body bytes, using the inline layout shown below.
 
 The application can enqueue body bytes over multiple TX callbacks, handling FIFO
 backpressure and scheduling TX events as usual. Further writes contain only body
-bytes, without additional message metadata or chunk framing. The transport adds
-``Transfer-Encoding: chunked``, omits ``Content-Length`` and encodes the chunks.
+bytes, without additional message metadata or chunk framing. HTTP/1 adds
+``Transfer-Encoding: chunked`` and encodes the chunks. HTTP/2 and HTTP/3 send raw
+body bytes in DATA frames. These protocols omit ``Content-Length``.
 
 After writing all body bytes to the TX FIFO, signal EOF with
 ``vnet_shutdown_session()``:
@@ -51,16 +108,31 @@ After writing all body bytes to the TX FIFO, signal EOF with
   rv = vnet_shutdown_session (&args);
   ASSERT (rv == 0);
 
-The transport drains pending TX data and sends the terminating chunk. The
+The transport drains pending TX data and sends the terminating chunk (HTTP/1),
+``END_STREAM`` (HTTP/2), or QUIC stream FIN (HTTP/3).
+HTTP/2 sets ``END_STREAM`` on the final DATA payload,
+or sends an empty DATA frame if EOF arrives after the FIFO has drained. Empty
+final DATA does not require stream or connection flow-control credit. The
 application can signal EOF while data remains in the TX FIFO; an empty body also
 requires EOF. Client request shutdown keeps RX open for the response. For server
 responses, shutdown finishes the response and closes the session.
 ``vnet_disconnect_session()`` also finishes pending streamed data, but fully closes
 the session, including the response direction on a client.
 
-Streamed HTTP/1 messages use one request and response per connection. The
+Streamed HTTP/1 messages use one request and response per connection. Streamed
+HTTP/2 and HTTP/3 messages use one request and response per application session;
+finishing a response leaves the shared connection available for other streams. The
 ``HTTP_MSG_DATA_INLINE`` and ``HTTP_MSG_DATA_PTR`` examples below describe bodies
 with a known length.
+
+``HTTP_MSG_DATA_STREAMING`` selects an unknown body length independently of the
+number of bytes currently queued. Its ``body_len`` stays zero; the transport uses
+its own body buffer accounting. For known-length messages, zero ``body_len``
+means an empty body and no shutdown is needed to indicate body completion.
+TX shutdown records that no more body bytes will be enqueued. It does not mean
+that pending bytes or the protocol's end-of-message framing have been sent.
+
+.. _http_plugin_receiving_streamed_bodies:
 
 Receiving streamed bodies
 ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -75,6 +147,46 @@ drain any remaining data from its RX FIFO before finishing the message. Malforme
 or incomplete chunked bodies reset the session instead. A streamed HTTP/1 exchange
 uses one request and response per connection; the server can still send its
 response after receiving request EOF.
+
+HTTP/2 requests and responses with a body of unknown length use the same
+``HTTP_MSG_DATA_STREAMING`` layout and completion callback. DATA payloads are
+delivered as raw bytes; ``END_STREAM`` completes the message after its payload
+has been queued in the application RX FIFO. Initial HEADERS that already end an
+empty message retain the known-empty ``HTTP_MSG_DATA_INLINE`` layout. A present
+``Content-Length: 0`` also denotes a known-empty body rather than streaming.
+An interrupted connection or reset before ``END_STREAM`` resets the application
+session. Receiving request EOF leaves the response direction available. A streamed
+exchange uses one application session. HTTP/2 stream EOF itself does not close
+the shared connection; explicit parent-session
+disconnect retains its connection-close semantics.
+
+HTTP/3 uses the same streaming receive layout when ``Content-Length`` is absent
+and the body is not already known to be empty. QUIC stream FIN completes the body
+after all HTTP/3 frames have been validated and their DATA payloads have been
+queued in the application RX FIFO. Incomplete framing, stream resets and a
+connection close before message completion reset the application session.
+Receiving request FIN leaves the response direction available. A streamed
+response uses one application session and does not close the shared connection
+until the application explicitly disconnects its parent session.
+
+Trailers on streamed HTTP/2 and HTTP/3 messages are decoded, validated and
+discarded within the configured field-section size limit. They do not produce
+another ``http_msg_t`` or change the initial headers exposed to the
+application. HTTP/2 trailers must carry ``END_STREAM``; body completion waits
+for the entire field block, including any CONTINUATION frames. HTTP/3 trailers
+do not complete a body until QUIC FIN arrives. Invalid trailer fields reset an
+active application session; compression and framing errors can also terminate
+the shared connection.
+
+The streaming TX interface accepts body bytes only; it does not expose an API for
+sending trailer fields. Applications that require a known body length must check
+``msg.data.type`` before interpreting ``body_len``. The HTTP static server discards
+streamed GET content within the configured request body size limit and handles
+requests after message completion. Other streamed requests are rejected with
+``411 Length Required``. The CLI client and server support
+streaming; use ``http cli client ... stream`` or ``http client put ...`` to
+send an unknown-length request, and the CLI server's ``/echo-stream`` endpoint
+for a streamed response.
 
 Server application
 ^^^^^^^^^^^^^^^^^^
@@ -118,42 +230,25 @@ Now application can start reading HTTP data. First let's read the target path:
 
 .. code-block:: C
 
-  u8 *target_path;
-  if (msg.data.target_path_len == 0)
+  u8 *target_path = 0;
+  if (msg.data.target_path_len)
     {
-      /* your error handling */
-    }
-  vec_validate (target_path, msg.data.target_path_len - 1);
-  rv = svm_fifo_peek (ts->rx_fifo, msg.data.target_path_offset, msg.data.target_path_len, target_path);
-  ASSERT (rv == msg.data.target_path_len);
-
-Target path might be in some cases empty (e.g. CONNECT method), you can read more about target forms in RFC9112 section 3.2.
-In case of origin and absolute form HTTP plugin always sets ``target_path_offset`` after leading slash character.
-
-Example bellow validates "absolute-path" rule, as described in RFC9110 section 4.1, additionally application can get information if percent encoding is used and decode path:
-
-.. code-block:: C
-
-  int is_encoded = 0;
-  if (http_validate_abs_path_syntax (target_path, &is_encoded))
-    {
-      /* your error handling */
-    }
-  if (is_encoded)
-    {
-      u8 *decoded = http_percent_decode (target_path, vec_len (target_path));
-      vec_free (target_path);
-      target_path = decoded;
+      vec_validate (target_path, msg.data.target_path_len - 1);
+      rv = svm_fifo_peek (ts->rx_fifo, msg.data.target_path_offset,
+                          msg.data.target_path_len, target_path);
+      ASSERT (rv == msg.data.target_path_len);
     }
 
-More on topic when to decode in RFC3986 section 2.4.
+The HTTP transport validates the path and query syntax before delivering them
+in their encoded form. The path slice omits the leading slash when present and
+can be empty. Applications decide how to normalize the path, such as removing
+dot segments when serving files, and when to decode percent escapes.
 
-When application serves static files, it is highly recommended to sanitize target path by removing dot segments (you don't want to risk path traversal attack):
-
-.. code-block:: C
-
-  u8 *sanitized_path;
-  sanitized_path = http_path_remove_dot_segments (target_path);
+Use ``http_path_iter_init`` and ``http_path_iter_next`` to split the validated
+path on literal slashes. The iterator yields borrowed slices, including empty
+segments, and reports whether each contains percent escapes. Decode each
+encoded slice with ``http_percent_decode_to`` to preserve an escaped slash as
+data within its segment.
 
 Let's move to target query which is optional. Percent encoding might be used too, but we skip it for brevity:
 
@@ -166,10 +261,6 @@ Let's move to target query which is optional. Percent encoding might be used too
       rv = svm_fifo_peek (ts->rx_fifo, msg.data.target_query_offset,
 			  msg.data.target_query_len, target_query);
       ASSERT (rv == msg.data.target_query_len);
-      if (http_validate_query_syntax (target_query, 0))
-        {
-          /* your error handling */
-        }
     }
 
 And now for something completely different, headers.
@@ -251,6 +342,9 @@ Modified example above:
         }
     }
 
+The following body reader assumes a known length. Check ``msg.data.type`` first;
+for ``HTTP_MSG_DATA_STREAMING``, use :ref:`http_plugin_receiving_streamed_bodies`.
+
 Finally application reads body  (if any), which might be received in multiple pieces (depends on size), so we might need some state machine in ``builtin_app_rx_callback``.
 We will add following members to our session context structure:
 
@@ -302,7 +396,7 @@ Now we can start reading body content, following block of code could be executed
     }
 
 .. note::
-    When body content is read from the ``rx_fifo`` app need to send notification to HTTP layer if requested, it is required for HTTP/2 flow control.
+    When body content is read from the ``rx_fifo`` app need to send notification to HTTP layer if requested, it is required for flow control.
 
 Sending data
 """"""""""""""
@@ -574,6 +668,9 @@ Following example shows how to parse headers:
       http_free_header_table (&ht);
     }
 
+The following body reader assumes a known length. Check ``msg.data.type`` first;
+for ``HTTP_MSG_DATA_STREAMING``, use :ref:`http_plugin_receiving_streamed_bodies`.
+
 Finally application reads body, which might be received in multiple pieces (depends on size), so we might need some state machine in ``builtin_app_rx_callback``.
 We will add following members to our session context structure:
 
@@ -662,5 +759,76 @@ port is always the listener's port, regardless of ``h3_alt_svc_port``.
 
 Applications that create separate listeners can set ``h3_alt_svc_port`` in
 ``transport_endpt_cfg_http_t`` on the HTTP/1 and HTTP/2 listener. The port is in
-host byte order. A nonzero value advertises the configured UDP port; zero
+host byte order. A nonzero value advertises the configured UDP port. Zero
 disables advertisement for listeners that do not combine TLS and QUIC.
+
+Request methods
+^^^^^^^^^^^^^^^
+
+GET, POST, PUT, HEAD, OPTIONS, DELETE, and PATCH are available to applications
+over HTTP/1, HTTP/2, and HTTP/3. CONNECT and the optional draft CONNECT-UDP
+method use the existing tunnel interfaces. Method names are case sensitive.
+The plugin can reject an unsupported method with 501. HTTP/1 returns 400 when
+its request-line parser classifies the method as malformed. Applications decide
+which recognized methods are permitted for each resource and generate their
+own responses, including 405 with an appropriate Allow header.
+
+OPTIONS requests are delivered to the application. An asterisk target is
+represented by a one-byte request path containing ``*``. Ordinary request
+paths retain the existing convention of omitting their leading slash. The
+received ``http_msg_data_t.target_form`` identifies the original target form.
+Applications must use ``HTTP_TARGET_ASTERISK_FORM`` to distinguish server-wide
+OPTIONS from a resource path such as ``/*`` or ``/%2A``. For HTTP/2 and HTTP/3,
+this field describes the ``:path`` form, or authority form for CONNECT without
+``:path``. Outgoing targets retain their existing wire-format path contract.
+The plugin does not generate OPTIONS responses or infer application capabilities.
+
+HEAD responses contain no wire body. On reception, ``body_len`` contains the
+representation length advertised by Content-Length, or zero when that header
+is absent. Applications use the request method to distinguish this metadata
+from body bytes. They must not wait for or dequeue ``body_len`` bytes for HEAD.
+Use the received header table to distinguish an absent Content-Length from an
+explicit zero. All three versions validate Content-Length with the same unsigned
+64-bit parser.
+
+HTTP/1 publishes the HEAD reply after parsing and validating the response
+headers. HTTP/2 publishes it after processing ``END_STREAM``, and HTTP/3 after
+processing QUIC stream ``FIN``. Until publication, staged headers remain
+unreadable in the application FIFO. HTTP/3 delivers a completed reply even if
+the application session cannot be reused. If opening a replacement stream fails,
+the receive notification precedes the session closure notification.
+
+To send a HEAD reply with a known representation length, set ``body_len`` to
+the length of the corresponding GET representation. The plugin generates
+Content-Length where the status permits it. Enqueue only the reply metadata and
+headers, without body bytes or a body pointer. For ``HTTP_MSG_DATA_PTR``, a
+header pointer is still required when headers are present.
+
+When the representation length of a final HEAD reply is unknown, use
+``HTTP_MSG_DATA_STREAMING`` with ``body_len`` set to zero. The plugin omits
+Content-Length. In both cases the reply ends after the headers, without transfer
+coding, DATA frames, or application EOF. Status 304 supports both known and
+unknown representation lengths. Set ``body_len`` to zero for statuses 1xx,
+204, and 205. The plugin omits Content-Length for 1xx and 204.
+
+The plugin consumes valid informational replies internally, except for HTTP/1
+protocol switching. The request stays active while waiting for a final reply,
+and any active request upload can continue. Automatic Expect/100-continue
+upload negotiation and forwarding informational responses to proxy applications
+are not provided.
+
+HTTP/2 CONNECT-UDP compatibility
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Listeners configured with ``HTTP_ENDPT_CFG_F_ENABLE_CONNECT_UDP_DRAFT03`` and
+``HTTP_UDP_TUNNEL_DGRAM`` use RFC 9297/9298 DATAGRAM capsules in both directions
+for HTTP/2 requests with ``:method CONNECT-UDP``, ``:scheme https``, and no
+``:protocol``. These requests still select the UDP destination using
+``:authority``. Requests using the draft-03 ``:scheme masque`` keep draft-03
+framing, and standard extended CONNECT uses the MASQUE URI template.
+
+The legacy HTTPS headers previously selected draft-03 framing on these
+listeners. Clients sending these headers must now include Context ID zero in
+each UDP DATAGRAM capsule. Identical request headers cannot distinguish clients
+using different body formats. The framing is selected from the request headers
+and listener configuration before any UDP payload is read.

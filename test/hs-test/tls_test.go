@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"strings"
 	"time"
 
@@ -19,8 +20,78 @@ var (
 func init() {
 	RegisterTlsTests(TlsAlpMatchTest, TlsAlpnOverlapMatchTest, TlsAlpnServerPriorityMatchTest, TlsAlpnMismatchTest,
 		TlsAlpnEmptyServerListTest, TlsAlpnEmptyClientListTest, TlsCrlRejectThenAllowTest,
-		TlsPicotlsAlpnEmptyServerListTest, TlsPicotlsAlpnEmptyClientListTest, TlsPeerCertCloseTest)
+		TlsPicotlsAlpnEmptyServerListTest, TlsPicotlsAlpnEmptyClientListTest, TlsPeerCertCloseTest, TlsIpSanTest,
+		TlsDtlsLostFlightTest, TlsServerNameTest)
 	RegisterTlsTapTests(TlsFinDrainTest)
+}
+
+func TlsIpSanTest(s *TlsSuite) {
+	serverVpp := s.Containers.ServerVpp.VppInstance
+	clientVpp := s.Containers.ClientVpp.VppInstance
+	serverIP := s.Interfaces.Server.Ip4AddressString()
+	uri := "tls://" + JoinHostPort(serverIP, s.Ports.Port1)
+	dnsName := "peer.example.test"
+	a := s.CreateTlsTestArtifacts("tls-ip-san", dnsName,
+		[]net.IP{net.ParseIP(serverIP), net.ParseIP("2001:db8::10")}, []string{dnsName},
+		s.Containers.ServerVpp, s.Containers.ClientVpp)
+
+	o := serverVpp.Vppctl("test tls server cert " + a.ServerCert + " key " + a.ServerKey + " uri " + uri)
+	AssertContains(o, "server started")
+	client := "test tls client verify hostname ca-cert " + a.CaCert + " uri " + uri + " hostname "
+	for _, hostname := range []string{serverIP, "2001:0db8:0:0:0:0:0:10", dnsName} {
+		o = clientVpp.Vppctl(client + hostname)
+		AssertContains(o, "TLS version:")
+	}
+	for _, hostname := range []string{"192.0.2.20", "2001:db8::20"} {
+		o = clientVpp.Vppctl(client + hostname)
+		AssertContains(o, "connect error failed tls handshake")
+	}
+}
+
+// DTLS must retransmit lost handshake flights once their retransmit timers expire
+func TlsDtlsLostFlightTest(s *TlsSuite) {
+	serverVpp := s.Containers.ServerVpp.VppInstance
+	clientVpp := s.Containers.ClientVpp.VppInstance
+	uri := "dtls://" + JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1)
+	dropRoute := " " + s.Interfaces.Client.Ip4AddressString() + "/32 via drop"
+
+	AssertContains(serverVpp.Vppctl("test tls server uri "+uri), "server started")
+	// Lose the first flights. Openssl retransmits them a second after sending them
+	AssertEmpty(serverVpp.Vppctl("ip route add" + dropRoute))
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		serverVpp.Vppctl("ip route del" + dropRoute)
+	}()
+	o := clientVpp.Vppctl("test tls client uri " + uri)
+	Log(o)
+	AssertContains(o, "ALPN selected")
+	AssertNotContains(o, "timeout")
+	o = serverVpp.Vppctl("show test tls server")
+	Log(o)
+	AssertContains(o, "accepted connections 1")
+}
+
+func TlsServerNameTest(s *TlsSuite) {
+	uri := "tls://" + JoinHostPort(s.Interfaces.Server.Ip4AddressString(), s.Ports.Port1)
+	a := s.CreateTlsTestArtifacts("tls-server-name", tlsTestServerName, nil, []string{tlsTestServerName},
+		s.Containers.ServerVpp, s.Containers.ClientVpp)
+	tlsServerName(s.Containers.ServerVpp.VppInstance, s.Containers.ClientVpp.VppInstance, uri, a)
+}
+
+const tlsTestServerName = "sni.example.test"
+
+// The server retrieves the server name the client sent as SNI
+func tlsServerName(serverVpp, clientVpp *VppInstance, uri string, a TlsCrlTestArtifacts) {
+	o := serverVpp.Vppctl("test tls server cert " + a.ServerCert + " key " + a.ServerKey + " uri " + uri)
+	AssertContains(o, "server started")
+	o = clientVpp.Vppctl("test tls client verify hostname ca-cert " + a.CaCert + " uri " + uri +
+		" hostname " + tlsTestServerName)
+	Log(o)
+	AssertContains(o, "TLS version: 1.3")
+	o = serverVpp.Vppctl("show test tls server")
+	Log(o)
+	AssertContains(o, "accepted connections 1")
+	AssertContains(o, "server name "+tlsTestServerName)
 }
 
 func TlsPeerCertCloseTest(s *TlsSuite) {
@@ -30,8 +101,8 @@ func TlsPeerCertCloseTest(s *TlsSuite) {
 	tlsPeerCertClose(s.Containers.ServerVpp.VppInstance, s.Containers.ClientVpp.VppInstance, uri, a)
 }
 
-// Retrieve borrowed leaf and chain certificates in separate calls (leaf only for
-// QUIC), then wait for connection teardown before reusing the pools.
+// Retrieve borrowed leaf and chain certificates in separate calls and in one call
+// (leaf only for QUIC), then wait for connection teardown before reusing the pools.
 func tlsPeerCertClose(serverVpp, clientVpp *VppInstance, uri string, a TlsCrlTestArtifacts) {
 	isQuic := strings.HasPrefix(uri, "quic://")
 	cleanupTimeout := 5 * time.Second

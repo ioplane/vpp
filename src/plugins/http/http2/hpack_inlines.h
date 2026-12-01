@@ -127,36 +127,36 @@ hpack_encode_int (u8 *dst, uword value, u8 prefix_len)
   return dst;
 }
 
-/**
- * Decode
- *
- * @param src Pointer to source buffer which will be advanced
- * @param end End of the source buffer
- * @param buf     Pointer to the buffer where string is decoded which will be
- *                advanced by number of written bytes
- * @param buf_len Length the buffer, will be decreased
- *
- * @return @c HPACK_ERROR_NONE on success
- *
- * @note Caller is responsible to check if there is somthing left in source
- * buffer first
- */
+always_inline void
+hpack_store_huffman_symbol (u8 symbol, u8 **buf, uword *buf_len, uword *decoded_len)
+{
+  if (!decoded_len || *buf_len)
+    {
+      *(*buf)++ = symbol;
+      (*buf_len)--;
+    }
+  if (decoded_len)
+    (*decoded_len)++;
+}
+
+/* With decoded_len, validate and count the whole string while storing only
+ * the prefix that fits in the output buffer. */
 always_inline hpack_error_t
-hpack_decode_huffman (u8 **src, u8 *end, u8 **buf, uword *buf_len)
+hpack_decode_huffman_inline (u8 *p, u8 *end, u8 **buf, uword *buf_len, uword *decoded_len)
 {
   u64 accumulator = 0;
   u8 accumulator_len = 0;
-  u8 *p;
   hpack_huffman_code_t *code;
 
-  p = *src;
+  if (decoded_len)
+    *decoded_len = 0;
   /* An empty Huffman string is valid, semantic validation handles empty fields. */
   if (p == end)
     return HPACK_ERROR_NONE;
   while (1)
     {
       /* out of space?  */
-      if (*buf_len == 0)
+      if (!decoded_len && *buf_len == 0)
 	return HPACK_ERROR_UNKNOWN;
       /* refill */
       while (p < end && accumulator_len <= 56)
@@ -166,14 +166,13 @@ hpack_decode_huffman (u8 **src, u8 *end, u8 **buf, uword *buf_len)
 	  accumulator |= (u64) *p++;
 	}
       /* first try short codes (5 - 8 bits) */
+      /* coverity[negative_shift] - accumulator_len is 8 to 64 after refill */
       code =
 	&huff_code_table_fast[(u8) (accumulator >> (accumulator_len - 8))];
       /* zero code length mean no luck */
       if (PREDICT_TRUE (code->code_len))
 	{
-	  **buf = code->symbol;
-	  (*buf)++;
-	  (*buf_len)--;
+	  hpack_store_huffman_symbol (code->symbol, buf, buf_len, decoded_len);
 	  accumulator_len -= code->code_len;
 	}
       else
@@ -195,14 +194,15 @@ hpack_decode_huffman (u8 **src, u8 *end, u8 **buf, uword *buf_len)
 	  if (hg->code_len > accumulator_len)
 	    return HPACK_ERROR_COMPRESSION;
 	  /* trim code to correct length */
+	  /* coverity[large_shift] - slow table code lengths are at most 30 */
 	  u32 code = (accumulator >> (accumulator_len - hg->code_len)) &
 		     ((1 << hg->code_len) - 1);
-	  if (!code)
+	  /* The 30-bit EOS symbol is forbidden inside a string. */
+	  if (code == 0x3fffffff)
 	    return HPACK_ERROR_COMPRESSION;
 	  /* find symbol in the list */
-	  **buf = hg->symbols[code - hg->first_code];
-	  (*buf)++;
-	  (*buf_len)--;
+	  hpack_store_huffman_symbol (hg->symbols[code - hg->first_code], buf, buf_len,
+				      decoded_len);
 	  accumulator_len -= hg->code_len;
 	}
       /* all done */
@@ -217,21 +217,21 @@ hpack_decode_huffman (u8 **src, u8 *end, u8 **buf, uword *buf_len)
 		break;
 
 	      /* out of space?  */
-	      if (*buf_len == 0)
+	      if (!decoded_len && *buf_len == 0)
 		return HPACK_ERROR_UNKNOWN;
 
-	      /* if bogus EOF check bellow will fail */
 	      code = &huff_code_table_fast[(u8) (accumulator
 						 << (8 - accumulator_len))];
-	      **buf = code->symbol;
-	      (*buf)++;
-	      (*buf_len)--;
+	      if (!code->code_len || code->code_len > accumulator_len)
+		return HPACK_ERROR_COMPRESSION;
+	      hpack_store_huffman_symbol (code->symbol, buf, buf_len, decoded_len);
 	      accumulator_len -= code->code_len;
 	      /* end at byte boundary? */
 	      if (accumulator_len == 0)
 		break;
 	    }
 	  /* we must end with EOS here */
+	  /* coverity[overflow_before_widen] - at most 4 bits remain here */
 	  if (((1 << accumulator_len) - 1) !=
 	      (accumulator & ((1 << accumulator_len) - 1)))
 	    return HPACK_ERROR_COMPRESSION;
@@ -239,6 +239,12 @@ hpack_decode_huffman (u8 **src, u8 *end, u8 **buf, uword *buf_len)
 	}
     }
   return HPACK_ERROR_NONE;
+}
+
+always_inline hpack_error_t
+hpack_decode_huffman (u8 **src, u8 *end, u8 **buf, uword *buf_len)
+{
+  return hpack_decode_huffman_inline (*src, end, buf, buf_len, 0);
 }
 
 /**
@@ -379,10 +385,22 @@ hpack_parse_method (u8 *value, u32 value_len)
     case 4:
       if (!memcmp (value, "POST", 4))
 	return HTTP_REQ_POST;
+      if (!memcmp (value, "HEAD", 4))
+	return HTTP_REQ_HEAD;
+      break;
+    case 5:
+      if (!memcmp (value, "PATCH", 5))
+	return HTTP_REQ_PATCH;
+      break;
+    case 6:
+      if (!memcmp (value, "DELETE", 6))
+	return HTTP_REQ_DELETE;
       break;
     case 7:
       if (!memcmp (value, "CONNECT", 7))
 	return HTTP_REQ_CONNECT;
+      if (!memcmp (value, "OPTIONS", 7))
+	return HTTP_REQ_OPTIONS;
       break;
     case 11:
       if (!memcmp (value, "CONNECT-UDP", 11))
@@ -419,89 +437,6 @@ hpack_parse_scheme (u8 *value, u32 value_len)
   return HTTP_URL_SCHEME_UNKNOWN;
 }
 
-typedef struct
-{
-  u8 *host;
-  u32 host_len;
-  u32 port;
-  u8 has_port;
-  u8 is_ip6;
-  ip6_address_t ip6;
-} hpack_authority_t;
-
-always_inline u8
-hpack_authority_parse (u8 *value, u32 len, u8 require_port, u8 allow_userinfo,
-		       hpack_authority_t *out)
-{
-  u8 *p, *end, *host = value;
-  clib_memset (out, 0, sizeof (*out));
-  if (!len)
-    return 0;
-  end = value + len;
-  p = memchr (value, '@', len);
-  if (p)
-    {
-      if (!allow_userinfo ||
-	  http_validate_uri_component (value, p - value, HTTP_URI_COMPONENT_USERINFO, 0))
-	return 0;
-      host = p + 1;
-    }
-  if (host == end)
-    return 0;
-  if (*host == '[')
-    {
-      u8 *close = memchr (host, ']', end - host);
-      if (!close || close - host < 3)
-	return 0;
-      p = host + 1;
-      if (*p == 'v' || *p == 'V')
-	{
-	  /* IPvFuture = 'v' 1*HEXDIG '.' 1*(unreserved / sub-delims / ':') */
-	  u8 *version = ++p;
-	  while (p < close && isxdigit (*p))
-	    p++;
-	  if (p == version || p == close || *p++ != '.' || p == close)
-	    return 0;
-	  for (; p < close; p++)
-	    if (!http_uri_reg_name_char_is_valid (*p) && *p != ':')
-	      return 0;
-	}
-      else
-	{
-	  if (_http_parse_ip6 (&p, close, &out->ip6) || p != close)
-	    return 0;
-	  out->is_ip6 = 1;
-	}
-      out->host_len = close + 1 - host;
-      p = close + 1;
-    }
-  else
-    {
-      p = memchr (host, ':', end - host);
-      if (!p)
-	p = end;
-      out->host_len = p - host;
-      if (!out->host_len ||
-	  http_validate_uri_component (host, out->host_len, HTTP_URI_COMPONENT_REG_NAME, 0))
-	return 0;
-    }
-  out->host = host;
-  if (p != end)
-    {
-      if (*p++ != ':')
-	return 0;
-      out->has_port = p != end;
-      if (out->has_port)
-	{
-	  u16 port;
-	  if (_http_parse_port (&p, end, &port) || p != end)
-	    return 0;
-	  out->port = clib_net_to_host_u16 (port);
-	}
-    }
-  return !require_port || out->has_port;
-}
-
 always_inline u8
 hpack_normalized_host_byte (u8 **p, u8 *end)
 {
@@ -519,7 +454,7 @@ hpack_normalized_host_byte (u8 **p, u8 *end)
 }
 
 always_inline u8
-hpack_authority_hosts_equal (hpack_authority_t *a, hpack_authority_t *b)
+hpack_authority_hosts_equal (http_target_authority_t *a, http_target_authority_t *b)
 {
   if (a->is_ip6 && b->is_ip6)
     return !memcmp (&a->ip6, &b->ip6, sizeof (a->ip6));
@@ -538,7 +473,7 @@ hpack_validate_request_pseudo_headers (hpack_request_control_data_t *cd, u8 enab
   const u16 scheme_path = HPACK_PSEUDO_HEADER_SCHEME_PARSED | HPACK_PSEUDO_HEADER_PATH_PARSED;
   const u16 authority = HPACK_PSEUDO_HEADER_AUTHORITY_PARSED;
   const u16 protocol = HPACK_PSEUDO_HEADER_PROTOCOL_PARSED;
-  hpack_authority_t a, h;
+  http_target_authority_t a, h;
   u8 connect = cd->method == HTTP_REQ_CONNECT;
   u8 extended = (cd->parsed_bitmap & protocol) != 0;
 
@@ -557,19 +492,26 @@ hpack_validate_request_pseudo_headers (hpack_request_control_data_t *cd, u8 enab
 	return HPACK_ERROR_PROTOCOL;
       if (!cd->path_len ||
 	  (cd->path[0] != '/' && !(cd->is_options && cd->path_len == 1 && cd->path[0] == '*')) ||
-	  http_validate_target_syntax (cd->path, cd->path_len, 1, 0))
+	  _http_validate_uri_component (cd->path, cd->path_len, HTTP_URI_COMPONENT_QUERY, 0,
+					&cd->query_offset))
+	return HPACK_ERROR_PROTOCOL;
+      /* http_set_target_path stores each component in a u16 without its delimiter. */
+      if (cd->path_len > UINT16_MAX &&
+	  (cd->query_offset - (cd->path[0] == '/') > UINT16_MAX ||
+	   (cd->query_offset < cd->path_len && cd->path_len - cd->query_offset - 1 > UINT16_MAX)))
 	return HPACK_ERROR_PROTOCOL;
       if (extended && !(cd->parsed_bitmap & authority))
 	return HPACK_ERROR_PROTOCOL;
     }
 
-  if (cd->host_parsed && !hpack_authority_parse (cd->host, cd->host_len, 0, 0, &h))
+  if (cd->host_parsed && !http_target_authority_parse (cd->host, cd->host_len, 0, 0, &h))
     return HPACK_ERROR_PROTOCOL;
   if (cd->parsed_bitmap & authority)
     {
       u8 require_port = (connect && !extended) || cd->method == HTTP_REQ_CONNECT_UDP;
       u8 userinfo = !connect && cd->scheme == HTTP_URL_SCHEME_UNKNOWN;
-      if (!hpack_authority_parse (cd->authority, cd->authority_len, require_port, userinfo, &a))
+      if (!http_target_authority_parse (cd->authority, cd->authority_len, require_port, userinfo,
+					&a))
 	return HPACK_ERROR_PROTOCOL;
       if (cd->host_parsed)
 	{
@@ -620,8 +562,8 @@ hpack_parse_req_pseudo_header (u8 *name, u32 name_len, u8 *value,
 			       u32 value_len,
 			       hpack_request_control_data_t *control_data)
 {
-  HTTP_DBG (2, "%U: %U", format_http_bytes, name, name_len, format_http_bytes,
-	    value, value_len);
+  HTTP_DBG (2, "%U: %U", format_http_bytes, name, (uword) name_len, format_http_bytes, value,
+	    (uword) value_len);
   switch (name_len)
     {
     case 5:
@@ -702,8 +644,8 @@ hpack_parse_resp_pseudo_header (u8 *name, u32 name_len, u8 *value,
 				u32 value_len,
 				hpack_response_control_data_t *control_data)
 {
-  HTTP_DBG (2, "%U: %U", format_http_bytes, name, name_len, format_http_bytes,
-	    value, value_len);
+  HTTP_DBG (2, "%U: %U", format_http_bytes, name, (uword) name_len, format_http_bytes, value,
+	    (uword) value_len);
   switch (name_len)
     {
     case 7:
@@ -762,9 +704,12 @@ hpack_preprocess_header (u8 *name, u32 name_len, u8 *value, u32 value_len,
 	}
       break;
     case 14:
-      if (!memcmp (name, "content-length", 14) &&
-	  *content_len_header_index == ~0)
-	*content_len_header_index = index;
+      if (!memcmp (name, "content-length", 14))
+	{
+	  if (*content_len_header_index != ~0)
+	    return HPACK_ERROR_PROTOCOL;
+	  *content_len_header_index = index;
+	}
       break;
     case 16:
       if (!memcmp (name, "proxy-connection", 16))
@@ -778,6 +723,36 @@ hpack_preprocess_header (u8 *name, u32 name_len, u8 *value, u32 value_len,
       break;
     }
   return HPACK_ERROR_NONE;
+}
+
+/* Validate and discard trailers without changing the initial field list.
+ * Continue decoding after a semantic error to preserve HPACK table updates. */
+always_inline hpack_error_t
+hpack_decode_trailers (u8 *src, u8 *end, u8 *dst, u32 dst_len, void *decoder_ctx,
+		       hpack_header_decoder_fn *decoder_fn)
+{
+  u8 *p = src, *b = dst, *name, never_index, message_error = 0;
+  u32 name_len, value_len;
+  uword b_left = dst_len, content_len_index = ~0;
+  hpack_error_t rv;
+
+  while (p != end)
+    {
+      name = b;
+      never_index = 0;
+      rv = decoder_fn (&p, end, &b, &b_left, &name_len, &value_len, decoder_ctx, &never_index);
+      if (rv)
+	return rv;
+      if (message_error)
+	continue;
+      if (!hpack_header_name_is_valid (name, name_len) ||
+	  !hpack_header_value_is_valid (name + name_len, value_len) ||
+	  hpack_preprocess_header (name, name_len, name + name_len, value_len, 0,
+				   &content_len_index) ||
+	  content_len_index != ~0)
+	message_error = 1;
+    }
+  return message_error ? HPACK_ERROR_PROTOCOL : HPACK_ERROR_NONE;
 }
 
 always_inline hpack_error_t

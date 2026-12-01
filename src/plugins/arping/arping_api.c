@@ -6,13 +6,12 @@
 #include <vlib/unix/unix.h>
 #include <vlib/pci/pci.h>
 #include <vnet/ethernet/ethernet.h>
-#include <vnet/format_fns.h>
 #include <vnet/ip/ip_types_api.h>
 
 #include <arping/arping.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/ethernet/ethernet_types_api.h>
 
 /* define message IDs */
@@ -32,13 +31,13 @@ vl_api_arping_t_handler (vl_api_arping_t *mp)
   int rv;
 
   if (mp->sw_if_index != ~0)
-    VALIDATE_SW_IF_INDEX (mp);
+    VALIDATE_SW_IF_INDEX_END (mp);
 
   ip_address_decode2 (&mp->address, &args.address);
   args.interval = clib_net_to_host_f64 (mp->interval);
-  args.repeat = ntohl (mp->repeat);
+  args.repeat = mp->repeat;
   args.is_garp = mp->is_garp;
-  args.sw_if_index = ntohl (mp->sw_if_index);
+  args.sw_if_index = mp->sw_if_index;
   args.silence = 1;
 
   arping_run_command (vm, &args);
@@ -46,8 +45,7 @@ vl_api_arping_t_handler (vl_api_arping_t *mp)
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO2 (VL_API_ARPING_REPLY,
-		({ rmp->reply_count = ntohl (args.reply_count); }));
+  REPLY_MACRO2_END (VL_API_ARPING_REPLY, ({ rmp->reply_count = args.reply_count; }));
 }
 
 static void
@@ -60,13 +58,13 @@ vl_api_arping_acd_t_handler (vl_api_arping_acd_t *mp)
   int rv;
 
   if (mp->sw_if_index != ~0)
-    VALIDATE_SW_IF_INDEX (mp);
+    VALIDATE_SW_IF_INDEX_END (mp);
 
   ip_address_decode2 (&mp->address, &args.address);
   args.interval = clib_net_to_host_f64 (mp->interval);
-  args.repeat = ntohl (mp->repeat);
+  args.repeat = mp->repeat;
   args.is_garp = mp->is_garp;
-  args.sw_if_index = ntohl (mp->sw_if_index);
+  args.sw_if_index = mp->sw_if_index;
   args.silence = 1;
 
   arping_run_command (vm, &args);
@@ -74,10 +72,10 @@ vl_api_arping_acd_t_handler (vl_api_arping_acd_t *mp)
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO2 (VL_API_ARPING_ACD_REPLY, ({
-		  rmp->reply_count = ntohl (args.reply_count);
-		  mac_address_encode (&args.recv.from4.mac, rmp->mac_address);
-		}));
+  REPLY_MACRO2_END (VL_API_ARPING_ACD_REPLY, ({
+		      rmp->reply_count = args.reply_count;
+		      mac_address_encode (&args.recv.from4.mac, rmp->mac_address);
+		    }));
 }
 
 /* set tup the API message handling tables */

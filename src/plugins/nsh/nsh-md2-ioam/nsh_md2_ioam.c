@@ -12,7 +12,7 @@
 #include <nsh/nsh-md2-ioam/nsh_md2_ioam.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
 #include <vnet/fib/ip6_fib.h>
 #include <vnet/fib/ip4_fib.h>
@@ -22,11 +22,6 @@
 #define vl_typedefs
 #include <nsh/nsh.api.h>
 #undef vl_typedefs
-
-/* define generated endian-swappers */
-#define vl_endianfun
-#include <nsh/nsh.api.h>
-#undef vl_endianfun
 
 nsh_md2_ioam_main_t nsh_md2_ioam_main;
 

@@ -19,16 +19,7 @@ VLIB_REGISTER_LOG_CLASS (dev_log, static) = {
 static int
 _vnet_dev_queue_size_validate (u32 size, vnet_dev_queue_config_t c)
 {
-  if (size < c.min_size)
-    return 0;
-  if (size > c.max_size)
-    return 0;
-  if (c.size_is_power_of_two && count_set_bits (size) != 1)
-    return 0;
-  if (c.multiplier && size % c.multiplier)
-    return 0;
-
-  return 1;
+  return vnet_dev_queue_size_is_valid (size, &c);
 }
 
 vnet_dev_rv_t
@@ -71,6 +62,8 @@ vnet_dev_api_attach (vlib_main_t *vm, vnet_dev_api_attach_args_t *args)
       if (args->driver_name[0] &&
 	  strcmp (args->driver_name, driver->registration->name))
 	continue;
+      if (driver->bus_index != bus->index)
+	continue;
       if (driver->ops.probe)
 	{
 	  vnet_dev_probe_args_t pa = {
@@ -101,6 +94,7 @@ vnet_dev_api_attach (vlib_main_t *vm, vnet_dev_api_attach_args_t *args)
     }
   dev->description = dev_desc;
   dev->probe_handle = probe_handle;
+  vnet_dev_crypto_config_copy (&dev->crypto_config, &args->crypto);
 
   if (driver->registration->device.args)
     dev->args = clib_args_init (driver->registration->device.args);
@@ -130,8 +124,7 @@ done:
 
   if (rv != VNET_DEV_OK && dev)
     {
-      vnet_dev_process_quit (vm, dev);
-      vnet_dev_free (vm, dev);
+      vnet_dev_process_call_op_no_rv (vm, dev, vnet_dev_discard);
     }
   else if (dev)
     args->dev_index = dev->index;
@@ -402,6 +395,15 @@ vnet_dev_api_port_set_rss_config (vlib_main_t *vm, vnet_dev_api_port_set_rss_con
 	       args->rss_config.key, args->rss_config.key_len);
   if (args->rss_config.set_lut)
     log_debug (dev, "port %u RSS LUT with %u entries", args->port_id, args->rss_config.lut_len);
+  if (args->rss_config.set_function)
+    log_debug (dev, "port %u RSS function %U", args->port_id, format_vnet_dev_rss_function,
+	       args->rss_config.function);
+  for (u32 i = 0; i < VNET_DEV_RSS_N_CLASSES; i++)
+    if (args->rss_config.fields[i].is_set)
+      log_debug (dev, "port %u RSS class %U fields %U", args->port_id, format_vnet_dev_rss_class, i,
+		 format_vnet_dev_rss_fields, args->rss_config.fields[i].as_u32);
+    else if (args->rss_config.reset_classes & (1 << i))
+      log_debug (dev, "port %u RSS class %U inherits", args->port_id, format_vnet_dev_rss_class, i);
 
   port = vnet_dev_get_port_by_id (dev, args->port_id);
   if (!port)

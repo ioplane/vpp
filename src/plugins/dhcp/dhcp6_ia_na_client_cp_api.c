@@ -7,12 +7,11 @@
  */
 
 #include <vnet/vnet.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
 #include <dhcp/dhcp6_ia_na_client_dp.h>
 
 /* define message IDs */
-#include <vnet/format_fns.h>
 #include <dhcp/dhcp6_ia_na_client_cp.api_enum.h>
 #include <dhcp/dhcp6_ia_na_client_cp.api_types.h>
 
@@ -32,15 +31,15 @@ static void
   u32 sw_if_index;
   int rv = 0;
 
-  VALIDATE_SW_IF_INDEX (mp);
+  VALIDATE_SW_IF_INDEX_END (mp);
 
-  sw_if_index = ntohl (mp->sw_if_index);
+  sw_if_index = mp->sw_if_index;
 
   rv = dhcp6_client_enable_disable (sw_if_index, mp->enable);
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO (VL_API_DHCP6_CLIENT_ENABLE_DISABLE_REPLY);
+  REPLY_MACRO_END (VL_API_DHCP6_CLIENT_ENABLE_DISABLE_REPLY);
 }
 
 #define vl_msg_name_crc_list

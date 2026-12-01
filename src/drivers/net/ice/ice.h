@@ -105,6 +105,9 @@ typedef struct
 } ice_vsi_t;
 
 /* rss.c */
+/* addresses and ports of the outer or, with inner, of the inner headers */
+#define ICE_RSS_TUNNEL_FIELDS (VNET_DEV_RSS_FIELDS_4_TUPLE | VNET_DEV_RSS_FIELDS_INNER)
+
 typedef struct
 {
   u16 id;
@@ -199,6 +202,7 @@ vnet_dev_rv_t ice_aq_request_resource (vlib_main_t *, vnet_dev_t *, u16, u16, u3
 vnet_dev_rv_t ice_aq_release_resource (vlib_main_t *, vnet_dev_t *, u16);
 vnet_dev_rv_t ice_aq_add_vsi (vlib_main_t *, vnet_dev_t *, ice_aqc_vsi_props_t *, u16 *);
 vnet_dev_rv_t ice_aq_get_vsi (vlib_main_t *, vnet_dev_t *, u16, ice_aqc_vsi_props_t *);
+vnet_dev_rv_t ice_aq_update_vsi (vlib_main_t *, vnet_dev_t *, u16, ice_aqc_vsi_props_t *);
 vnet_dev_rv_t ice_aq_free_vsi (vlib_main_t *, vnet_dev_t *, u16);
 vnet_dev_rv_t ice_aq_upload_section (vlib_main_t *, vnet_dev_t *, void *, u16);
 vnet_dev_rv_t ice_aq_add_txq_group (vlib_main_t *, vnet_dev_t *, ice_aqc_add_txq_group_t *);
@@ -227,13 +231,14 @@ void ice_port_counter_poll (vlib_main_t *, vnet_dev_port_t *);
 
 /* format.c */
 vnet_dev_op_with_ptr_t ice_dump_capabilities;
-format_function_t format_ice_port_status;
-format_function_t format_ice_dev_info;
+styled_format_fn_t styled_format_ice_port_status;
+styled_format_fn_t styled_format_ice_dev_info;
+styled_format_fn_t styled_format_ice_dev_caps;
 format_function_t format_ice_family;
 format_function_t format_ice_adminq_opcode;
-format_function_t format_ice_rx_queue_info;
+styled_format_fn_t styled_format_ice_rx_queue_info;
 format_function_t format_ice_rx_trace;
-format_function_t format_ice_tx_queue_info;
+styled_format_fn_t styled_format_ice_tx_queue_info;
 format_function_t format_ice_tx_desc;
 format_function_t format_ice_tx_trace;
 
@@ -270,6 +275,8 @@ void ice_rss_profiles_dispose (vnet_dev_port_t *);
 vnet_dev_rv_t ice_rss_init (vlib_main_t *, vnet_dev_port_t *);
 vnet_dev_rv_t ice_rss_set_config (vlib_main_t *, vnet_dev_port_t *, const vnet_dev_rss_config_t *);
 vnet_dev_rv_t ice_rss_validate_config (vnet_dev_port_t *, const vnet_dev_rss_config_t *);
+vnet_dev_rv_t ice_rss_validate_fields (vlib_main_t *, vnet_dev_port_t *,
+				       const vnet_dev_rss_config_t *);
 
 /* rss_format.c */
 vnet_dev_op_with_ptr_t ice_dump_rss;
@@ -281,7 +288,7 @@ extern vnet_dev_node_t ice_rx_node;
 extern vnet_dev_node_t ice_tx_node;
 
 /* vsi_format.c */
-format_function_t format_ice_vsi_summary;
+styled_format_fn_t styled_format_ice_vsi_summary;
 vnet_dev_op_with_ptr_t ice_dump_vsi;
 
 static_always_inline u32

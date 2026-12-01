@@ -34,8 +34,8 @@ DEFINE_VAPI_MSG_IDS_IP_API_JSON;
 DEFINE_VAPI_MSG_IDS_FAKE_API_JSON;
 
 static char *app_name = nullptr;
-static char *api_prefix = nullptr;
-static bool use_uds = false;
+static char *api_sock_path = nullptr;
+static bool use_socket_only = false;
 static const int max_outstanding_requests = 32;
 static const int response_queue_size = 32;
 
@@ -61,9 +61,8 @@ Connection con;
 
 void setup (void)
 {
-  vapi_error_e rv =
-    con.connect (app_name, api_prefix, max_outstanding_requests,
-		 response_queue_size, true, use_uds);
+  vapi_error_e rv = con.connect (app_name, api_sock_path, max_outstanding_requests,
+				 response_queue_size, true, use_socket_only);
   ck_assert_int_eq (VAPI_OK, rv);
 }
 
@@ -390,6 +389,22 @@ START_TEST (test_unsupported)
 
 END_TEST;
 
+START_TEST (test_unknown_msg)
+{
+  printf ("--- Unknown message ids ---\n");
+  if (use_socket_only)
+    {
+      /* vapi_stop_rx_thread () only works with the memfd region's queue */
+      return;
+    }
+  /* rx_thread_exit has no VAPI type, so no client can register its id */
+  vapi_stop_rx_thread (con.get_ctx ());
+  vapi_error_e rv = con.dispatch (nullptr, 1);
+  ck_assert_int_eq (VAPI_EINVAL, rv);
+}
+
+END_TEST;
+
 START_TEST (test_pmtu)
 {
   printf ("--- Set ip_path_mtu to test stream rpc ---\n");
@@ -456,6 +471,7 @@ Suite *test_suite (void)
   tcase_add_test (tc_cpp_api, test_loopbacks_1);
   tcase_add_test (tc_cpp_api, test_loopbacks_2);
   tcase_add_test (tc_cpp_api, test_unsupported);
+  tcase_add_test (tc_cpp_api, test_unknown_msg);
   tcase_add_test (tc_cpp_api, test_pmtu);
   suite_add_tcase (s, tc_cpp_api);
 
@@ -470,19 +486,18 @@ int main (int argc, char *argv[])
       return EXIT_FAILURE;
     }
   app_name = argv[1];
-  api_prefix = argv[2];
-  if (!strcmp (argv[3], "shm"))
-    use_uds = 0;
-  else if (!strcmp (argv[3], "uds"))
-    use_uds = 1;
+  api_sock_path = argv[2];
+  if (!strcmp (argv[3], "memfd"))
+    use_socket_only = 0;
+  else if (!strcmp (argv[3], "socket"))
+    use_socket_only = 1;
   else
     {
-      printf ("Unrecognised required argument '%s', expected 'uds' or 'shm'.",
-	      argv[3]);
+      printf ("Unrecognised required argument '%s', expected 'socket' or 'memfd'.\n", argv[3]);
       return EXIT_FAILURE;
     }
-  printf ("App name: `%s', API prefix: `%s', use unix sockets %d\n", app_name,
-	  api_prefix, use_uds);
+  printf ("App name: `%s', API socket: `%s', messages over the socket %d\n", app_name,
+	  api_sock_path, use_socket_only);
 
   int number_failed;
   Suite *s;

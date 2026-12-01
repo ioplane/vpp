@@ -424,6 +424,11 @@ ikev2_parse_sa_payload (ike_payload_header_t * ikep, u32 rlen)
           transform_ptr += tlen;
 	}
 
+      /* RFC 7296 section 3.3.1: the length covers the header, SPI and all
+	 Transforms. This also keeps proposal_ptr advancing on every pass. */
+      if (transform_ptr != proposal_ptr + clib_net_to_host_u16 (sap->proposal_len))
+	goto data_corrupted;
+
       proposal_ptr += clib_net_to_host_u16 (sap->proposal_len);
     }
   while (proposal_ptr < (plen - sizeof (*ikep)) && sap->last_or_more == 2);
@@ -544,18 +549,16 @@ ikev2_parse_notify_payload (ike_payload_header_t * ikep, u32 rlen)
       goto cleanup;
     }
 
-  if (plen > (sizeof (*n) + n->spi_size))
-    {
-      if (plen <= sizeof (*n) + n->spi_size)
-        goto cleanup;
+  u32 data_len = plen > sizeof (*n) + n->spi_size ? plen - sizeof (*n) - n->spi_size : 0;
 
-      u32 data_len = plen - sizeof (*n) - n->spi_size;
-      if ((r->msg_type == IKEV2_NOTIFY_MSG_NAT_DETECTION_SOURCE_IP ||
-	   r->msg_type == IKEV2_NOTIFY_MSG_NAT_DETECTION_DESTINATION_IP) &&
-	  data_len != SHA_DIGEST_LENGTH)
-	goto cleanup;
-      vec_add (r->data, n->payload + n->spi_size, data_len);
-    }
+  /* the callers compare the data with a digest of this size */
+  if ((r->msg_type == IKEV2_NOTIFY_MSG_NAT_DETECTION_SOURCE_IP ||
+       r->msg_type == IKEV2_NOTIFY_MSG_NAT_DETECTION_DESTINATION_IP) &&
+      data_len != SHA_DIGEST_LENGTH)
+    goto cleanup;
+
+  if (data_len)
+    vec_add (r->data, n->payload + n->spi_size, data_len);
   return r;
 
 cleanup:

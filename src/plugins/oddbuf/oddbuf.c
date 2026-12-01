@@ -9,7 +9,7 @@
 #include <oddbuf/oddbuf.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vpp/app/version.h>
 #include <stdbool.h>
 
@@ -112,13 +112,13 @@ static void vl_api_oddbuf_enable_disable_t_handler
   u32 sw_if_index;
   int rv;
 
-  VALIDATE_SW_IF_INDEX (mp);
+  VALIDATE_SW_IF_INDEX_END (mp);
 
-  sw_if_index = clib_net_to_host_u32 (mp->sw_if_index);
+  sw_if_index = mp->sw_if_index;
   rv = oddbuf_enable_disable (omp, sw_if_index, (int) (mp->enable_disable));
 
   BAD_SW_IF_INDEX_LABEL;
-  REPLY_MACRO (VL_API_ODDBUF_ENABLE_DISABLE_REPLY);
+  REPLY_MACRO_END (VL_API_ODDBUF_ENABLE_DISABLE_REPLY);
 }
 
 #include <oddbuf/oddbuf.api.c>

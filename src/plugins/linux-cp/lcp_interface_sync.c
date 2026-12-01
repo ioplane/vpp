@@ -63,6 +63,13 @@ lcp_itf_pair_sync_state (lcp_itf_pair_t *lip)
 	sw->mtu[VNET_MTU_L3], sup_sw->mtu[VNET_MTU_L3]);
       state = 0;
     }
+
+  /* The kernel drops the IPv4 routes through a link that goes down without
+   * telling us, so have the RTM_NEWLINK for this down flush them from the FIB
+   * (lcp_router_link_add).
+   */
+  if (!state)
+    lip->lip_flags |= LIP_FLAG_FLUSH_PATHS;
   lcp_itf_set_link_state (lip, state);
 
   /* Linux will clamp MTU of children when the parent is lower. VPP is fine
@@ -374,7 +381,7 @@ lcp_itf_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_create)
   const vnet_sw_interface_t *sw;
   uword is_sub;
 
-  if (!lcp_auto_subint ())
+  if (!lcp_auto_subint () || lcp_get_netlink_processing_active ())
     return NULL;
 
   sw = vnet_get_sw_interface_or_null (vnm, sw_if_index);

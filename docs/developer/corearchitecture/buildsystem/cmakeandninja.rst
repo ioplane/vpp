@@ -62,6 +62,49 @@ of files: rule/function definitions, and target lists.
       add_subdirectory(${dir})
     endforeach()
 
+Selecting the plugins to build
+------------------------------
+
+All plugins are built by default. ``./configure -P <list>`` builds only the
+plugins in the comma separated list, and the cmake variable
+``VPP_EXCLUDED_PLUGINS`` takes plugins out of the full build. To change the
+selection of a configured build tree without remembering the variables, use
+the targets which exist for every plugin directory:
+
+::
+
+    ninja enable-plugin-ssh
+    ninja disable-plugin-ssh
+
+The name is the one the plugin registers with ``add_vpp_plugin``, for example
+``soft-rss``. Underscores in the name are always changed to dashes, so
+``soft_rss`` is the same plugin, and the dashes are always changed to
+underscores in the names of the files and the cmake targets of the plugin,
+which are ``soft_rss_plugin.so`` and ``soft_rss_plugin``. The names with either
+spelling are accepted in ``./configure -P``, in ``VPP_PLUGINS`` and in
+``VPP_EXCLUDED_PLUGINS``, the targets have the names with dashes. The targets
+change the plugin list, configure the build tree again, and print the result. Run ``ninja`` after
+that to build. A plugin which needs a library that is not installed is skipped
+by its own ``CMakeLists.txt`` and stays out of the build, with a warning from
+cmake.
+
+The drivers, the crypto engines, the tools and the tests have the same targets,
+``enable-driver-<name>``, ``enable-crypto-engine-<name>``,
+``enable-tool-<name>``, ``enable-test-<name>`` and the ``disable-`` ones, which
+change ``VPP_DRIVERS``, ``VPP_CRYPTO_ENGINES``, ``VPP_TOOLS`` and
+``VPP_TESTS``:
+
+::
+
+    ninja disable-driver-mlx5
+    ninja enable-crypto-engine-openssl
+
+The name is the one given to ``add_vpp_driver``, ``add_vpp_crypto_engine``,
+``add_vpp_tool`` or ``add_vpp_test``, and it is not changed. Disabling an item in a build which builds all of them
+turns the list into the items that are built now, without the disabled one. If
+the new lists do not configure, for example when the driver is not available on
+the platform, the build tree stays as it was.
+
 How to write a plugin CMakeLists.txt file
 -----------------------------------------
 
@@ -181,7 +224,6 @@ Here's approximately what you'll see:
      MUSDK_INCLUDE_DIR                MUSDK_INCLUDE_DIR-NOTFOUND
      MUSDK_LIB                        MUSDK_LIB-NOTFOUND
      PRE_DATA_SIZE                    128
-     VPP_API_TEST_BUILTIN             ON
      VPP_BUILD_G2                     OFF
      VPP_BUILD_PERFTOOL               OFF
      VPP_BUILD_VCL_TESTS              ON

@@ -344,8 +344,8 @@ echo_attach_session (uword segment_handle, uword rxf_offset, uword txf_offset,
   fs = fifo_segment_get_segment (&em->segment_main, fs_index);
   s->rx_fifo = fifo_segment_alloc_fifo_w_offset (fs, rxf_offset);
   s->tx_fifo = fifo_segment_alloc_fifo_w_offset (fs, txf_offset);
-  s->rx_fifo->segment_index = fs_index;
-  s->tx_fifo->segment_index = fs_index;
+  s->rx_fifo->app_segment_index = fs_index;
+  s->tx_fifo->app_segment_index = fs_index;
   s->rx_fifo->vpp_sh = s->vpp_session_handle;
   s->tx_fifo->vpp_sh = s->vpp_session_handle;
   s->rx_fifo->app_session_index = s->session_index;
@@ -532,18 +532,8 @@ vl_api_app_attach_reply_t_handler (vl_api_app_attach_reply_t * mp)
     }
   else
     {
-      segment_name = vl_api_from_api_to_new_c_string (&mp->segment_name);
-      rv = echo_segment_attach (segment_handle, segment_name, SSVM_SEGMENT_SHM,
-				-1);
-      if (rv != 0)
-	{
-	  ECHO_FAIL (ECHO_FAIL_VL_API_SVM_FIFO_SEG_ATTACH,
-		     "svm_fifo_segment_attach ('%s') "
-		     "failed on SSVM_SEGMENT_SHM", segment_name);
-	  vec_free (segment_name);
-	  goto failed;
-	}
-      vec_free (segment_name);
+      ECHO_FAIL (ECHO_FAIL_VL_API_SVM_FIFO_SEG_ATTACH, "vpp did not pass the segment as a memfd");
+      goto failed;
     }
   ECHO_LOG (2, "Mapped segment 0x%lx", segment_handle);
 
@@ -574,21 +564,13 @@ _(APPLICATION_DETACH_REPLY, application_detach_reply)            \
 _(APP_ADD_CERT_KEY_PAIR_REPLY, app_add_cert_key_pair_reply)      \
 _(APP_DEL_CERT_KEY_PAIR_REPLY, app_del_cert_key_pair_reply)
 
-#define vl_endianfun
-#include <vnet/session/session.api.h>
-#undef vl_endianfun
-
-#define vl_calcsizefun
-#include <vnet/session/session.api.h>
-#undef vl_calcsizefun
-
-#define vl_printfun
-#include <vnet/session/session.api.h>
-#undef vl_printfun
-
 #define vl_api_version(n, v) static u32 api_version = v;
 #include <vnet/session/session.api.h>
 #undef vl_api_version
+
+/* the API descriptors of the file, to check the size of the messages */
+#include <vlibapi/api_desc.h>
+#include <vnet/session/session.api_desc.c>
 
 void
 echo_api_hookup (echo_main_t * em)
@@ -607,14 +589,11 @@ echo_api_hookup (echo_main_t * em)
     .id = REPLY_MSG_ID_BASE + VL_API_##N,                                     \
     .name = #n,                                                               \
     .handler = vl_api_##n##_t_handler,                                        \
-    .endian = vl_api_##n##_t_endian,                                          \
-    .format_fn = vl_api_##n##_t_format,                                       \
     .size = sizeof (vl_api_##n##_t),                                          \
     .traced = 1,                                                              \
-    .tojson = vl_api_##n##_t_tojson,                                          \
-    .fromjson = vl_api_##n##_t_fromjson,                                      \
-    .calc_size = vl_api_##n##_t_calc_size,                                    \
   });
   foreach_quic_echo_msg;
 #undef _
+
+  vl_api_desc_register (vlibapi_get_main (), &session_api_desc, REPLY_MSG_ID_BASE);
 }

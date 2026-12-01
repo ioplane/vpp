@@ -78,9 +78,12 @@ bool vapi_is_msg_available (vapi_ctx_t ctx, vapi_msg_id_t type);
 /**
  * @brief connect to vpp
  *
+ * The api socket is used to get the memfd shared memory region, the
+ * messages are exchanged through the queues in it.
+ *
  * @param ctx opaque vapi context, must be allocated using vapi_ctx_alloc first
  * @param name application name
- * @param chroot_prefix shared memory prefix
+ * @param socket_path path of the api socket, NULL for the default
  * @param max_outstanding_requests max number of outstanding requests queued
  * @param response_queue_size size of the response queue
  * @param mode mode of operation - blocking or nonblocking
@@ -88,10 +91,8 @@ bool vapi_is_msg_available (vapi_ctx_t ctx, vapi_msg_id_t type);
  *
  * @return VAPI_OK on success, other error code on error
  */
-vapi_error_e vapi_connect (vapi_ctx_t ctx, const char *name,
-			   const char *chroot_prefix,
-			   int max_outstanding_requests,
-			   int response_queue_size, vapi_mode_e mode,
+vapi_error_e vapi_connect (vapi_ctx_t ctx, const char *name, const char *socket_path,
+			   int max_outstanding_requests, int response_queue_size, vapi_mode_e mode,
 			   bool handle_keepalives);
 
 /**
@@ -99,19 +100,19 @@ vapi_error_e vapi_connect (vapi_ctx_t ctx, const char *name,
  *
  * @param ctx opaque vapi context, must be allocated using vapi_ctx_alloc first
  * @param name application name
- * @param path shared memory prefix or path to unix socket
+ * @param path path of the api socket, NULL for the default
  * @param max_outstanding_requests max number of outstanding requests queued
  * @param response_queue_size size of the response queue
  * @param mode mode of operation - blocking or nonblocking
  * @param handle_keepalives - if true, automatically handle memclnt_keepalive
- * @param use_uds - if true, use unix domain socket transport
+ * @param use_socket_only - if true, exchange the messages over the api socket,
+ *                         not through the memfd region
  *
  * @return VAPI_OK on success, other error code on error
  */
-vapi_error_e vapi_connect_ex (vapi_ctx_t ctx, const char *name,
-			      const char *path, int max_outstanding_requests,
-			      int response_queue_size, vapi_mode_e mode,
-			      bool handle_keepalives, bool use_uds);
+vapi_error_e vapi_connect_ex (vapi_ctx_t ctx, const char *name, const char *path,
+			      int max_outstanding_requests, int response_queue_size,
+			      vapi_mode_e mode, bool handle_keepalives, bool use_socket_only);
 
 /**
  * @brief connect to vpp from a client in same process

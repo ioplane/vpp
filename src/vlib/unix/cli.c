@@ -907,6 +907,47 @@ unix_cli_pager_redraw (unix_cli_file_t * cf, clib_file_t * uf)
   unix_cli_pager_prompt (cf, uf);
 }
 
+/** @brief Length of the first line of a string, for the pager.
+ * A line ends after a newline, or when it has @c width columns. ANSI escape
+ * sequences take no columns and are never split, so coloured output wraps
+ * where it looks like it should.
+ *
+ * @param p     The string.
+ * @param len   Length of the string.
+ * @param width Terminal width.
+ * @return      Number of bytes of the line, including the newline if there is one.
+ */
+static word
+unix_cli_pager_line_length (u8 *p, word len, u32 width)
+{
+  word i = 0;
+  u32 col = 0;
+
+  while (i < len)
+    {
+      if (p[i] == '\n')
+	return i + 1;
+
+      if (p[i] == 0x1b && i + 1 < len && p[i + 1] == '[')
+	{
+	  /* parameters and intermediates, then the final byte */
+	  for (i += 2; i < len && (p[i] < 0x40 || p[i] > 0x7e); i++)
+	    ;
+	  if (i < len)
+	    i++;
+	  continue;
+	}
+
+      if (col == width)
+	break;
+
+      col++;
+      i++;
+    }
+
+  return i;
+}
+
 /** @brief Process and add a line to the pager index.
  * In normal operation this function will take the given character string
  * found in @c line and with length @c len_or_index and iterates the over the
@@ -961,11 +1002,7 @@ unix_cli_pager_add_line (unix_cli_file_t * cf, u8 * line, word len_or_index)
   while (i < len)
     {
       /* Find the next line, or run to terminal width, or run to EOL */
-      int l = len - i;
-      j = unix_vlib_findchr ((u8) '\n', p, l < width ? l : width);
-
-      if (j < l && p[j] == '\n')	/* incl \n */
-	j++;
+      j = unix_cli_pager_line_length (p, len - i, width);
 
       /* Add the line to the index */
       k = vec_len (cf->pager_index);
@@ -1527,7 +1564,7 @@ unix_cli_line_process_one (unix_cli_main_t * cm,
 {
   u8 *prev;
   u8 *save = 0;
-  u8 **possible_commands;
+  vlib_cli_completion_t *possible_commands;
   int j, delta;
 
   switch (action)
@@ -1940,11 +1977,10 @@ unix_cli_line_process_one (unix_cli_main_t * cm,
 	      break;
 	    }
 	}
-      possible_commands =
-	vlib_cli_get_possible_completions (cf->current_command);
+      possible_commands = vlib_cli_get_completions (cf->current_command);
       if (vec_len (possible_commands) == 1)
 	{
-	  u8 *completed = possible_commands[0];
+	  u8 *completed = possible_commands[0].text;
 	  j = cf->cursor;
 
 	  /* find the last word of current_command */
@@ -1975,16 +2011,19 @@ unix_cli_line_process_one (unix_cli_main_t * cm,
 	}
       else if (vec_len (possible_commands) >= 2)
 	{
-	  u8 **possible_command;
+	  vlib_cli_completion_t *possible_command;
+	  int have_help = 0;
 	  uword max_command_len = 0, min_command_len = ~0;
 	  u32 i;
 
 	  vec_foreach (possible_command, possible_commands)
 	  {
-	    if (vec_len (*possible_command) > max_command_len)
-	      max_command_len = vec_len (*possible_command);
-	    if (vec_len (*possible_command) < min_command_len)
-	      min_command_len = vec_len (*possible_command);
+	    if (vec_len (possible_command->text) > max_command_len)
+	      max_command_len = vec_len (possible_command->text);
+	    if (vec_len (possible_command->text) < min_command_len)
+	      min_command_len = vec_len (possible_command->text);
+	    if (possible_command->help)
+	      have_help = 1;
 	  }
 
 	  unix_vlib_cli_output_cooked (cf, uf, (u8 *) "\n", 1);
@@ -1992,18 +2031,22 @@ unix_cli_line_process_one (unix_cli_main_t * cm,
 	  i = 0;
 	  vec_foreach (possible_command, possible_commands)
 	  {
-	    if (i + max_command_len >= cf->width)
+	    if ((have_help && i > 0) || i + max_command_len >= cf->width)
 	      {
 		unix_vlib_cli_output_cooked (cf, uf, (u8 *) "\n", 1);
 		i = 0;
 	      }
-	    unix_vlib_cli_output_cooked (cf, uf, *possible_command,
-					 vec_len (*possible_command));
-	    for (j = vec_len (*possible_command); j < max_command_len + 2;
-		 j++)
+	    unix_vlib_cli_output_cooked (cf, uf, possible_command->text,
+					 vec_len (possible_command->text));
+	    for (j = vec_len (possible_command->text); j < max_command_len + 2; j++)
 	      {
 		unix_vlib_cli_output_cooked (cf, uf, (u8 *) " ", 1);
 	      }
+	    /* one candidate per line when there are descriptions, plain text
+	     * only so this works without ANSI support */
+	    if (possible_command->help)
+	      unix_vlib_cli_output_cooked (cf, uf, possible_command->help,
+					   vec_len (possible_command->help));
 	    i += max_command_len + 2;
 	  }
 
@@ -2033,9 +2076,9 @@ unix_cli_line_process_one (unix_cli_main_t * cm,
 	      {
 		if (common == '\0')
 		  {
-		    common = (*possible_command)[i];
+		    common = possible_command->text[i];
 		  }
-		else if (common != (*possible_command)[i])
+		else if (common != possible_command->text[i])
 		  {
 		    stop = 1;
 		    break;
@@ -2069,7 +2112,7 @@ unix_cli_line_process_one (unix_cli_main_t * cm,
 	  vec_append (cf->current_command, save);
 	  vec_free (save);
 	}
-      vec_free (possible_commands);
+      vlib_cli_completions_free (possible_commands);
 
       break;
     case UNIX_CLI_PARSE_ACTION_YANK:
@@ -3012,6 +3055,58 @@ unix_cli_listen_read_ready (clib_file_t * uf)
   return error;
 }
 
+static void
+unix_cli_set_size (unix_cli_file_t *cf, u16 width, u16 height)
+{
+  cf->width = clib_min (width, UNIX_CLI_MAX_TERMINAL_WIDTH);
+  if (cf->width == 0)
+    cf->width = UNIX_CLI_DEFAULT_TERMINAL_WIDTH;
+
+  cf->height = clib_min (height, UNIX_CLI_MAX_TERMINAL_HEIGHT);
+  if (cf->height == 0)
+    cf->height = UNIX_CLI_DEFAULT_TERMINAL_HEIGHT;
+}
+
+u32
+vlib_unix_cli_add_session (char *name, int fd, u16 width, u16 height, u8 ansi_capable)
+{
+  unix_main_t *um = &unix_main;
+  unix_cli_main_t *cm = &unix_cli_main;
+  unix_cli_file_t *cf;
+  u32 cf_index = unix_cli_file_add (cm, name, fd);
+
+  cf = pool_elt_at_index (cm->cli_file_pool, cf_index);
+  cf->is_socket = 1;
+  cf->is_interactive = 1;
+  cf->crlf_mode = 1;
+  cf->ansi_capable = ansi_capable;
+  cf->history_limit = um->cli_history_limit;
+  cf->has_history = cf->history_limit != 0;
+  cf->no_pager = um->cli_no_pager;
+  unix_cli_set_size (cf, width, height);
+
+  unix_cli_file_welcome (cm, cf);
+
+  return cf_index;
+}
+
+void
+vlib_unix_cli_set_session_size (u32 session, u16 width, u16 height)
+{
+  clib_file_main_t *fm = &file_main;
+  unix_cli_main_t *cm = &unix_cli_main;
+  unix_cli_file_t *cf;
+
+  if (pool_is_free_index (cm->cli_file_pool, session))
+    return;
+
+  cf = pool_elt_at_index (cm->cli_file_pool, session);
+  unix_cli_set_size (cf, width, height);
+
+  unix_cli_pager_reindex (cf);
+  unix_cli_pager_redraw (cf, clib_file_get (fm, cf->clib_file_index));
+}
+
 /** The system terminal has informed us that the window size
  * has changed.
  */
@@ -3179,7 +3274,10 @@ unix_cli_config (vlib_main_t * vm, unformat_input_t * input)
 	  tmp[i] = '\0';
 
 	  if (i)
-	    vlib_unix_recursive_mkdir ((char *) tmp);
+	    {
+	      clib_error_t *e = vlib_unix_recursive_mkdir ((char *) tmp);
+	      clib_error_report (e);
+	    }
 	  vec_free (tmp);
 	}
 
@@ -3191,6 +3289,7 @@ unix_cli_config (vlib_main_t * vm, unformat_input_t * input)
 	return error;
 
       template.read_function = unix_cli_listen_read_ready;
+      /* coverity[overflow_const] - s->fd is valid when clib_socket_init succeeds */
       template.file_descriptor = s->fd;
       template.description = format (0, "cli listener %s", s->config);
 
@@ -3244,7 +3343,7 @@ vlib_unix_cli_set_prompt (char *prompt)
 static unix_cli_file_t *
 unix_cli_file_if_exists (unix_cli_main_t * cm)
 {
-  if (!cm->cli_file_pool)
+  if (!cm->cli_file_pool || pool_is_free_index (cm->cli_file_pool, cm->current_input_file_index))
     return 0;
   return pool_elt_at_index (cm->cli_file_pool, cm->current_input_file_index);
 }
@@ -3273,13 +3372,43 @@ vlib_unix_cli_enable_disable_pager (u8 enable)
   return old;
 }
 
+u32
+vlib_unix_cli_terminal_width (void)
+{
+  unix_cli_main_t *cm = &unix_cli_main;
+  unix_cli_file_t *cf = unix_cli_file_if_interactive (cm);
+
+  return cf ? cf->width : 0;
+}
+
+u8
+vlib_unix_cli_ansi_capable (void)
+{
+  unix_cli_main_t *cm = &unix_cli_main;
+  unix_cli_file_t *cf = unix_cli_file_if_interactive (cm);
+
+  return cf && cf->ansi_capable;
+}
+
+u8
+vlib_unix_cli_plain_text_only (void)
+{
+  unix_cli_main_t *cm = &unix_cli_main;
+  unix_cli_file_t *cf = unix_cli_file_if_interactive (cm);
+
+  if ((unix_main.flags & UNIX_FLAG_NOCOLOR) || !cf || !cf->ansi_capable)
+    return 1;
+
+  /* the last session is not the one which runs the command, e.g. http cli server */
+  return vlib_get_current_process_node_index (vlib_get_main ()) != cf->process_node_index;
+}
+
 /** CLI command to quit the terminal session.
  * @note If this is a stdin session then this will
  *       shutdown VPP also.
  */
 static clib_error_t *
-unix_cli_quit (vlib_main_t * vm,
-	       unformat_input_t * input, vlib_cli_command_t * cmd)
+unix_cli_quit (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   unix_cli_main_t *cm = &unix_cli_main;
   unix_cli_file_t *cf;
@@ -3307,46 +3436,34 @@ unix_cli_quit (vlib_main_t * vm,
 VLIB_CLI_COMMAND (unix_cli_quit_command, static) = {
   .path = "quit",
   .short_help = "Exit CLI",
-  .function = unix_cli_quit,
+  .handler = unix_cli_quit,
 };
 
 VLIB_CLI_COMMAND (unix_cli_q_command, static) = {
   .path = "q",
   .short_help = "Exit CLI",
-  .function = unix_cli_quit,
+  .handler = unix_cli_quit,
 };
 
 VLIB_CLI_COMMAND (unix_cli_exit_command, static) = {
   .path = "exit",
   .short_help = "Exit CLI",
-  .function = unix_cli_quit,
+  .handler = unix_cli_quit,
 };
 
 /** CLI command to execute a VPP command script. */
 static clib_error_t *
-unix_cli_exec (vlib_main_t * vm,
-	       unformat_input_t * input, vlib_cli_command_t * cmd)
+unix_cli_exec (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  char *file_name;
-  int fd, rv = 0;
+  char *file_name = (char *) format (0, "%v%c", cli_get (ctx, "filename")->str, 0);
+  int fd = -1, rv = 0;
   unformat_input_t sub_input, in;
-  clib_error_t *error;
+  clib_error_t *error = 0;
   clib_macro_main_t *mm = 0;
   unix_cli_main_t *cm = &unix_cli_main;
   unix_cli_file_t *cf;
   u8 *file_data = 0;
-  file_name = 0;
-  fd = -1;
-  error = 0;
   struct stat s;
-
-
-  if (!unformat (input, "%s", &file_name))
-    {
-      error = clib_error_return (0, "expecting file name, got `%U'",
-				 format_unformat_error, input);
-      goto done;
-    }
 
   fd = open (file_name, O_RDONLY);
   if (fd < 0)
@@ -3379,8 +3496,8 @@ unix_cli_exec (vlib_main_t * vm,
 
   if (read (fd, file_data, s.st_size) != s.st_size)
     {
-      error = clib_error_return_unix (0, "Failed to read %d bytes from '%s'",
-				      s.st_size, file_name);
+      error =
+	clib_error_return_unix (0, "Failed to read %ld bytes from '%s'", s.st_size, file_name);
       vec_free (file_data);
       goto done;
     }
@@ -3458,33 +3575,19 @@ done:
 VLIB_CLI_COMMAND (cli_exec, static) = {
   .path = "exec",
   .short_help = "exec <filename>",
-  .function = unix_cli_exec,
+  .args = CLI_ARGS (CLI_VALUE ("filename", cli_type_string, .help = "file with CLI commands")),
+  .handler = unix_cli_exec,
   .is_mp_safe = 1,
 };
 
 /** CLI command to show various unix error statistics. */
 static clib_error_t *
-unix_show_errors (vlib_main_t * vm,
-		  unformat_input_t * input, vlib_cli_command_t * cmd)
+unix_show_errors (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   unix_main_t *um = &unix_main;
   clib_error_t *error = 0;
-  int i, n_errors_to_show;
+  int i, n_errors_to_show = cli_u64 (ctx, "count", 1 << 30);
   unix_error_history_t *unix_errors = 0;
-
-  n_errors_to_show = 1 << 30;
-
-  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (!unformat (input, "%d", &n_errors_to_show))
-	{
-	  error =
-	    clib_error_return (0,
-			       "expecting integer number of errors to show, got `%U'",
-			       format_unformat_error, input);
-	  goto done;
-	}
-    }
 
   n_errors_to_show =
     clib_min (ARRAY_LEN (um->error_history), n_errors_to_show);
@@ -3524,7 +3627,6 @@ unix_show_errors (vlib_main_t * vm,
 		       format_time_interval, "h:m:s:u", vlib_time_now (vm));
     }
 
-done:
   vec_free (unix_errors);
   return error;
 }
@@ -3532,13 +3634,14 @@ done:
 VLIB_CLI_COMMAND (cli_unix_show_errors, static) = {
   .path = "show unix errors",
   .short_help = "Show Unix system call error history",
-  .function = unix_show_errors,
+  .args = CLI_ARGS (CLI_VALUE ("count", cli_type_u32, .flags = CLI_F_OPTIONAL,
+			       .help = "number of errors to show")),
+  .handler = unix_show_errors,
 };
 
 /** CLI command to show session command history. */
 static clib_error_t *
-unix_cli_show_history (vlib_main_t * vm,
-		       unformat_input_t * input, vlib_cli_command_t * cmd)
+unix_cli_show_history (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   unix_cli_main_t *cm = &unix_cli_main;
   unix_cli_file_t *cf;
@@ -3567,13 +3670,12 @@ unix_cli_show_history (vlib_main_t * vm,
 VLIB_CLI_COMMAND (cli_unix_cli_show_history, static) = {
   .path = "history",
   .short_help = "Show current session command history",
-  .function = unix_cli_show_history,
+  .handler = unix_cli_show_history,
 };
 
 /** CLI command to show terminal status. */
 static clib_error_t *
-unix_cli_show_terminal (vlib_main_t * vm,
-			unformat_input_t * input, vlib_cli_command_t * cmd)
+unix_cli_show_terminal (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   unix_main_t *um = &unix_main;
   unix_cli_main_t *cm = &unix_cli_main;
@@ -3638,18 +3740,16 @@ unix_cli_show_terminal (vlib_main_t * vm,
 VLIB_CLI_COMMAND (cli_unix_cli_show_terminal, static) = {
   .path = "show terminal",
   .short_help = "Show current session terminal settings",
-  .function = unix_cli_show_terminal,
+  .handler = unix_cli_show_terminal,
 };
 
 /** CLI command to display a list of CLI sessions. */
 static clib_error_t *
-unix_cli_show_cli_sessions (vlib_main_t * vm,
-			    unformat_input_t * input,
-			    vlib_cli_command_t * cmd)
+unix_cli_show_cli_sessions (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   unix_cli_main_t *cm = &unix_cli_main;
   clib_file_main_t *fm = &file_main;
-  table_t table = {}, *t = &table;
+  table_t table = { .no_ansi = ctx->plain_text_only }, *t = &table;
   unix_cli_file_t *cf;
   clib_file_t *uf;
 
@@ -3719,49 +3819,30 @@ unix_cli_show_cli_sessions (vlib_main_t * vm,
 VLIB_CLI_COMMAND (cli_unix_cli_show_cli_sessions, static) = {
   .path = "show cli-sessions",
   .short_help = "Show current CLI sessions",
-  .function = unix_cli_show_cli_sessions,
+  .handler = unix_cli_show_cli_sessions,
 };
 
 /** CLI command to set terminal pager settings. */
 static clib_error_t *
-unix_cli_set_terminal_pager (vlib_main_t * vm,
-			     unformat_input_t * input,
-			     vlib_cli_command_t * cmd)
+unix_cli_set_terminal_pager (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   unix_main_t *um = &unix_main;
   unix_cli_main_t *cm = &unix_cli_main;
   unix_cli_file_t *cf;
-  unformat_input_t _line_input, *line_input = &_line_input;
-  clib_error_t *error = 0;
 
   if (!(cf = unix_cli_file_if_interactive (cm)))
     return clib_error_return (0, "invalid for non-interactive sessions");
 
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
+  if (cli_flag (ctx, "state"))
+    cf->no_pager = !cli_index (ctx, "state");
+  if (cli_flag (ctx, "limit"))
     {
-      if (unformat (line_input, "on"))
-	cf->no_pager = 0;
-      else if (unformat (line_input, "off"))
-	cf->no_pager = 1;
-      else if (unformat (line_input, "limit %u", &um->cli_pager_buffer_limit))
-	vlib_cli_output (vm,
-			 "Pager limit set to %u lines; note, this is global.\n",
-			 um->cli_pager_buffer_limit);
-      else
-	{
-	  error = clib_error_return (0, "unknown parameter: `%U`",
-				     format_unformat_error, line_input);
-	  goto done;
-	}
+      um->cli_pager_buffer_limit = cli_u64 (ctx, "limit", 0);
+      vlib_cli_output (vm, "Pager limit set to %u lines; note, this is global.\n",
+		       um->cli_pager_buffer_limit);
     }
 
-done:
-  unformat_free (line_input);
-
-  return error;
+  return 0;
 }
 
 /*?
@@ -3774,43 +3855,28 @@ done:
 VLIB_CLI_COMMAND (cli_unix_cli_set_terminal_pager, static) = {
   .path = "set terminal pager",
   .short_help = "set terminal pager [on|off] [limit <lines>]",
-  .function = unix_cli_set_terminal_pager,
+  .args =
+    CLI_ARGS (CLI_VALUE ("state", cli_type_bool, .flags = CLI_F_OPTIONAL),
+	      CLI_OPT_KEYWORD ("limit", cli_type_u32,
+			       .help = "number of lines of the pager buffer, for all sessions")),
+  .handler = unix_cli_set_terminal_pager,
 };
 
 /** CLI command to set terminal history settings. */
 static clib_error_t *
-unix_cli_set_terminal_history (vlib_main_t * vm,
-			       unformat_input_t * input,
-			       vlib_cli_command_t * cmd)
+unix_cli_set_terminal_history (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   unix_cli_main_t *cm = &unix_cli_main;
   unix_cli_file_t *cf;
-  unformat_input_t _line_input, *line_input = &_line_input;
   u32 limit;
-  clib_error_t *error = 0;
 
   if (!(cf = unix_cli_file_if_interactive (cm)))
     return clib_error_return (0, "invalid for non-interactive sessions");
 
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "on"))
-	cf->has_history = 1;
-      else if (unformat (line_input, "off"))
-	cf->has_history = 0;
-      else if (unformat (line_input, "limit %u", &cf->history_limit))
-	;
-      else
-	{
-	  error = clib_error_return (0, "unknown parameter: `%U`",
-				     format_unformat_error, line_input);
-	  goto done;
-	}
-
-    }
+  if (cli_flag (ctx, "state"))
+    cf->has_history = cli_index (ctx, "state") == 1;
+  if (cli_flag (ctx, "limit"))
+    cf->history_limit = cli_u64 (ctx, "limit", 0);
 
   /* If we reduced history size, or turned it off, purge the history */
   limit = cf->has_history ? cf->history_limit : 0;
@@ -3827,10 +3893,7 @@ unix_cli_set_terminal_history (vlib_main_t * vm,
       vec_delete (cf->command_history, limit, 0);
     }
 
-done:
-  unformat_free (line_input);
-
-  return error;
+  return 0;
 }
 
 /*?
@@ -3843,14 +3906,14 @@ done:
 VLIB_CLI_COMMAND (cli_unix_cli_set_terminal_history, static) = {
   .path = "set terminal history",
   .short_help = "set terminal history [on|off] [limit <lines>]",
-  .function = unix_cli_set_terminal_history,
+  .args = CLI_ARGS (CLI_VALUE ("state", cli_type_bool, .flags = CLI_F_OPTIONAL),
+		    CLI_OPT_KEYWORD ("limit", cli_type_u32, .help = "number of commands kept")),
+  .handler = unix_cli_set_terminal_history,
 };
 
 /** CLI command to set terminal ANSI settings. */
 static clib_error_t *
-unix_cli_set_terminal_ansi (vlib_main_t * vm,
-			    unformat_input_t * input,
-			    vlib_cli_command_t * cmd)
+unix_cli_set_terminal_ansi (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   unix_cli_main_t *cm = &unix_cli_main;
   unix_cli_file_t *cf;
@@ -3858,13 +3921,7 @@ unix_cli_set_terminal_ansi (vlib_main_t * vm,
   if (!(cf = unix_cli_file_if_interactive (cm)))
     return clib_error_return (0, "invalid for non-interactive sessions");
 
-  if (unformat (input, "on"))
-    cf->ansi_capable = 1;
-  else if (unformat (input, "off"))
-    cf->ansi_capable = 0;
-  else
-    return clib_error_return (0, "unknown parameter: `%U`",
-			      format_unformat_error, input);
+  cf->ansi_capable = cli_index (ctx, "state") == 1;
 
   return 0;
 }
@@ -3880,30 +3937,16 @@ unix_cli_set_terminal_ansi (vlib_main_t * vm,
 VLIB_CLI_COMMAND (cli_unix_cli_set_terminal_ansi, static) = {
   .path = "set terminal ansi",
   .short_help = "set terminal ansi [on|off]",
-  .function = unix_cli_set_terminal_ansi,
+  .args = CLI_ARGS (CLI_VALUE ("state", cli_type_bool)),
+  .handler = unix_cli_set_terminal_ansi,
 };
-
 
 #define MAX_CLI_WAIT 86400
 /** CLI command to wait <sec> seconds. Useful for exec script. */
 static clib_error_t *
-unix_wait_cmd (vlib_main_t * vm,
-	       unformat_input_t * input, vlib_cli_command_t * cmd)
+unix_wait_cmd (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  f64 sec = 1.0;
-
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "%f", &sec))
-	;
-      else
-	return clib_error_return (0, "unknown parameter: `%U`",
-				  format_unformat_error, input);
-    }
+  f64 sec = cli_get (ctx, "seconds")->f64;
 
   if (sec <= 0 || sec > MAX_CLI_WAIT || floor (sec * 1000) / 1000 != sec)
     return clib_error_return (0,
@@ -3912,86 +3955,58 @@ unix_wait_cmd (vlib_main_t * vm,
   vlib_process_wait_for_event_or_clock (vm, sec);
   vlib_cli_output (vm, "waited %.3f sec.", sec);
 
-  unformat_free (line_input);
   return 0;
 }
 VLIB_CLI_COMMAND (cli_unix_wait_cmd, static) = {
   .path = "wait",
   .short_help = "wait <sec>",
-  .function = unix_wait_cmd,
+  .args = CLI_ARGS (CLI_VALUE ("seconds", cli_type_duration, .flags = CLI_F_OPTIONAL, .def = "1")),
+  .handler = unix_wait_cmd,
 };
 
 static clib_error_t *
-echo_cmd (vlib_main_t * vm,
-	  unformat_input_t * input, vlib_cli_command_t * cmd)
+echo_cmd (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
+  cli_value_t *text = cli_get (ctx, "text");
 
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    {
-      vlib_cli_output (vm, "");
-      return 0;
-    }
+  vlib_cli_output (vm, "%v", text ? text->str : 0);
 
-  vlib_cli_output (vm, "%v", line_input->buffer);
-
-  unformat_free (line_input);
   return 0;
 }
 
 VLIB_CLI_COMMAND (cli_unix_echo_cmd, static) = {
   .path = "echo",
   .short_help = "echo <rest-of-line>",
-  .function = echo_cmd,
+  .args = CLI_ARGS (CLI_VALUE ("text", cli_type_rest, .flags = CLI_F_OPTIONAL)),
+  .handler = echo_cmd,
 };
 
 static clib_error_t *
-define_cmd_fn (vlib_main_t * vm,
-	       unformat_input_t * input, vlib_cli_command_t * cmd)
+define_cmd_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  u8 *macro_name;
-  unformat_input_t _line_input, *line_input = &_line_input;
+  u8 *macro_name = format (0, "%v%c", cli_get (ctx, "name")->str, 0);
+  u8 *value = format (0, "%v%c", cli_get (ctx, "value")->str, 0);
   clib_macro_main_t *mm = get_macro_main ();
-  clib_error_t *error;
 
-  if (!unformat (input, "%s", &macro_name))
-    return clib_error_return (0, "missing variable name...");
-
-  /* Remove white space */
-  (void) unformat (input, "");
-
-  /* Get a line of input. */
-  if (!unformat_user (input, unformat_line_input, line_input))
-    {
-      error = clib_error_return (0, "missing value for '%s'...", macro_name);
-      vec_free (macro_name);
-      return error;
-    }
-  /* the macro expander expects c-strings, not vectors... */
-  vec_add1 (line_input->buffer, 0);
-  clib_macro_set_value (mm, (char *) macro_name, (char *) line_input->buffer);
+  clib_macro_set_value (mm, (char *) macro_name, (char *) value);
   vec_free (macro_name);
-  unformat_free (line_input);
+  vec_free (value);
   return 0;
 }
 
 VLIB_CLI_COMMAND (define_cmd, static) = {
   .path = "define",
   .short_help = "define <variable-name> <value>",
-  .function = define_cmd_fn,
+  .args = CLI_ARGS (CLI_VALUE ("name", cli_type_string, .help = "name of the variable"),
+		    CLI_VALUE ("value", cli_type_rest, .help = "value, the rest of the line")),
+  .handler = define_cmd_fn,
 };
 
-
 static clib_error_t *
-undefine_cmd_fn (vlib_main_t * vm,
-		 unformat_input_t * input, vlib_cli_command_t * cmd)
+undefine_cmd_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  u8 *macro_name;
+  u8 *macro_name = format (0, "%v%c", cli_get (ctx, "name")->str, 0);
   clib_macro_main_t *mm = get_macro_main ();
-
-  if (!unformat (input, "%s", &macro_name))
-    return clib_error_return (0, "missing variable name...");
 
   if (clib_macro_unset (mm, (char *) macro_name))
     vlib_cli_output (vm, "%s wasn't set...", macro_name);
@@ -4003,20 +4018,15 @@ undefine_cmd_fn (vlib_main_t * vm,
 VLIB_CLI_COMMAND (undefine_cmd, static) = {
   .path = "undefine",
   .short_help = "undefine <variable-name>",
-  .function = undefine_cmd_fn,
+  .args = CLI_ARGS (CLI_VALUE ("name", cli_type_string, .help = "name of the variable")),
+  .handler = undefine_cmd_fn,
 };
 
 static clib_error_t *
-show_macro_cmd_fn (vlib_main_t * vm,
-		   unformat_input_t * input, vlib_cli_command_t * cmd)
+show_macro_cmd_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   clib_macro_main_t *mm = get_macro_main ();
-  int evaluate = 1;
-
-  if (unformat (input, "noevaluate %=", &evaluate, 0))
-    ;
-  else if (unformat (input, "noeval %=", &evaluate, 0))
-    ;
+  int evaluate = !cli_flag (ctx, "noevaluate");
 
   vlib_cli_output (vm, "%U", format_clib_macro_main, mm, evaluate);
   return 0;
@@ -4025,7 +4035,9 @@ show_macro_cmd_fn (vlib_main_t * vm,
 VLIB_CLI_COMMAND (show_macro, static) = {
   .path = "show macro",
   .short_help = "show macro [noevaluate]",
-  .function = show_macro_cmd_fn,
+  .args = CLI_ARGS (CLI_FLAG ("noevaluate", .alias = "noeval",
+			      .help = "do not evaluate the macros")),
+  .handler = show_macro_cmd_fn,
 };
 
 static clib_error_t *

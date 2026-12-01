@@ -75,6 +75,24 @@ For more details click on the links below or press next.
    gettingstarted/troubleshooting/index
 
 .. toctree::
+   :caption: Device Drivers
+   :maxdepth: 2
+
+   drivers/index
+
+.. toctree::
+   :caption: Crypto
+   :maxdepth: 2
+
+   crypto/crypto_user
+
+.. toctree::
+   :caption: Plugins
+   :maxdepth: 2
+
+   plugins/index
+
+.. toctree::
     :caption: Developer Documentation
     :maxdepth: 2
 
@@ -106,6 +124,7 @@ For more details click on the links below or press next.
     :maxdepth: 2
 
     contributing/gitreview
+    contributing/committer-etiquette
     contributing/writingdocs
     contributing/reportingissues/index
 

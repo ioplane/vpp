@@ -1,4 +1,4 @@
-# Copyright (c) 2018 Cisco and/or its affiliates.
+# Copyright (c) 2018-2026 Cisco and/or its affiliates.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at:
@@ -71,6 +71,7 @@ if(NOT DEFINED CMAKE_INSTALL_LIBDIR AND EXISTS "/etc/debian_version")
 endif()
 
 include(CheckCCompilerFlag)
+include(CheckCSourceCompiles)
 include(CheckIPOSupported)
 include(GNUInstallDirs)
 include(cmake/misc.cmake)
@@ -84,8 +85,13 @@ execute_process(
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   COMMAND scripts/version
   OUTPUT_VARIABLE VPP_VERSION
+  RESULT_VARIABLE VPP_VERSION_RESULT
   OUTPUT_STRIP_TRAILING_WHITESPACE
 )
+
+if (NOT VPP_VERSION_RESULT EQUAL 0 OR NOT VPP_VERSION)
+  message(FATAL_ERROR "No VPP version: fetch the v* git tags or write it to src/scripts/.version")
+endif()
 
 if (VPP_PLATFORM)
   set(VPP_VERSION ${VPP_VERSION}-${VPP_PLATFORM_NAME})
@@ -232,6 +238,27 @@ if(VPP_USE_LTO)
 endif()
 
 ##############################################################################
+# packed relative relocations
+##############################################################################
+#
+# The API descriptors have a relative relocation for each pointer, DT_RELR
+# stores them in a form which is about fifty times smaller. The linker makes the
+# binary need GLIBC_ABI_DT_RELR, so it can run only with glibc 2.36 or newer.
+
+set(VPP_LINK_PACK_RELR)
+execute_process(COMMAND getconf GNU_LIBC_VERSION
+  OUTPUT_VARIABLE glibc_version OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+string(REGEX REPLACE "^glibc " "" glibc_version "${glibc_version}")
+# ld from binutils older than 2.43 accepts the flag on aarch64 but ignores it
+set(CMAKE_REQUIRED_LINK_OPTIONS "-Wl,-z,pack-relative-relocs")
+check_c_source_compiles("int main (void) { return 0; }" linker_pack_relative_relocs_applied
+  FAIL_REGEX "pack-relative-relocs ignored")
+unset(CMAKE_REQUIRED_LINK_OPTIONS)
+if(linker_pack_relative_relocs_applied AND glibc_version VERSION_GREATER_EQUAL 2.36)
+  set(VPP_LINK_PACK_RELR "-Wl,-z,pack-relative-relocs")
+endif()
+
+##############################################################################
 # libvnet symbol visibility
 ##############################################################################
 
@@ -300,6 +327,8 @@ include(cmake/exec.cmake)
 include(cmake/plugin.cmake)
 include(cmake/crypto_engines.cmake)
 include(cmake/drivers.cmake)
+include(cmake/venv.cmake)
+include(cmake/docs.cmake)
 
 ##############################################################################
 # options
@@ -385,7 +414,7 @@ if(VPP_HOST_TOOLS_ONLY)
 elseif(${CMAKE_SYSTEM_NAME} MATCHES "Linux|FreeBSD")
   find_package(OpenSSL)
   set(SUBDIRS
-    vppinfra svm vlib vlibmemory vlibapi vnet vpp vat vat2 vcl vpp-api
+    vppinfra svm vlib vlibapi vnet vpp vat vat2 vcl vpp-api
     plugins drivers crypto_engines tools/vppapigen tools/g2 tools/perftool cmake
     pkg
     tools/appimage
@@ -409,6 +438,17 @@ get_property(_vpp_tests_list GLOBAL PROPERTY VPP_TESTS_LIST)
 list(REMOVE_DUPLICATES _vpp_tests_list)
 list(SORT _vpp_tests_list)
 set(VPP_TESTS_LIST ${_vpp_tests_list})
+
+# ninja enable-tool-<name>, disable-tool-<name>, enable-test-<name> and disable-test-<name>
+foreach(_kind tool test)
+  string(TOUPPER ${_kind} _KIND)
+  get_property(_registered GLOBAL PROPERTY VPP_${_KIND}S_ALL_LIST)
+  list(REMOVE_DUPLICATES _registered)
+  string(REPLACE ";" "," _built "${VPP_${_KIND}S_LIST}")
+  foreach(_name ${_registered})
+    vpp_add_select_targets(${_kind} ${_name} ${_name} "${VPP_${_KIND}S}" "" "${_built}")
+  endforeach()
+endforeach()
 
 ##############################################################################
 # detect if we are inside git repo and add configure dependency
@@ -456,6 +496,7 @@ if(TARGET vnet AND CMAKE_READELF)
 
   get_property(_vnet_export_check_plugins GLOBAL PROPERTY VPP_PLUGINS_LIST)
   foreach(name ${_vnet_export_check_plugins})
+    string(REPLACE "-" "_" name "${name}")
     if(TARGET ${name}_plugin)
       list(APPEND _vnet_export_check_dependencies ${name}_plugin)
       list(APPEND _vnet_export_check_consumers $<TARGET_FILE:${name}_plugin>)
@@ -532,6 +573,8 @@ pr("C compiler" "${CMAKE_C_COMPILER} (${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_
 pr("C flags" ${CMAKE_C_FLAGS}${CMAKE_C_FLAGS_${CMAKE_BUILD_TYPE_UC}})
 pr("Linker flags (apps)" ${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_EXE_LINKER_FLAGS_${CMAKE_BUILD_TYPE_UC}})
 pr("Linker flags (libs)" ${CMAKE_SHARED_LINKER_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS_${CMAKE_BUILD_TYPE_UC}})
+include(cmake/test.cmake)
+
 pr("Host processor" ${CMAKE_HOST_SYSTEM_PROCESSOR})
 pr("Target processor" ${CMAKE_SYSTEM_PROCESSOR})
 pr("Prefix path" ${CMAKE_PREFIX_PATH})

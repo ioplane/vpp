@@ -3,6 +3,7 @@
  * Copyright (c) 2018 Cisco and/or its affiliates.
  */
 
+#include <arpa/inet.h>
 #include <openssl/ssl.h>
 #include <openssl/conf.h>
 #include <openssl/err.h>
@@ -37,6 +38,7 @@ openssl_ctx_alloc_w_thread (clib_thread_index_t thread_index)
 
   clib_memset (*ctx, 0, sizeof (openssl_ctx_t));
   (*ctx)->ctx.c_thread_index = thread_index;
+  (*ctx)->timer_handle = TLSO_TIMER_INVALID;
   (*ctx)->ctx.tls_ctx_engine = CRYPTO_ENGINE_OPENSSL;
   (*ctx)->ctx.app_session_handle = SESSION_INVALID_HANDLE;
   (*ctx)->openssl_ctx_index = ctx - om->ctx_pool[thread_index];
@@ -58,6 +60,9 @@ static void
 openssl_ctx_free (tls_ctx_t * ctx)
 {
   openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
+
+  if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
+    openssl_timer_stop (oc);
 
   /* Cleanup ssl ctx unless migrated */
   if (!(ctx->flags & TLS_CONN_F_MIGRATED))
@@ -110,6 +115,10 @@ openssl_ctx_attach (clib_thread_index_t thread_index, void *ctx_ptr)
   sh = (*oc)->ctx.tls_session_handle;
   BIO_set_data ((*oc)->rbio, uword_to_pointer (sh, void *));
   BIO_set_data ((*oc)->wbio, uword_to_pointer (sh, void *));
+
+  /* Old thread stopped the retransmit timer, if any */
+  (*oc)->timer_handle = TLSO_TIMER_INVALID;
+  openssl_dtls_timer_update (*oc);
 
   return ((*oc)->openssl_ctx_index);
 }
@@ -293,6 +302,9 @@ format_openssl_alpn_proto (u8 *s, va_list *va)
 void
 openssl_handle_handshake_failure (tls_ctx_t *ctx)
 {
+  if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
+    openssl_timer_stop ((openssl_ctx_t *) ctx);
+
   /* Failed to renegotiate handshake */
   if (ctx->flags & TLS_CONN_F_HS_DONE)
     {
@@ -353,6 +365,8 @@ openssl_ctx_handshake_rx (tls_ctx_t *ctx, session_t *tls_session)
       if (err != SSL_ERROR_WANT_WRITE && err != SSL_ERROR_WANT_READ)
 	break;
     }
+  if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
+    openssl_dtls_timer_update (oc);
   TLS_DBG (2, "tls state for %u is %s", oc->openssl_ctx_index,
 	   SSL_state_string_long (oc->ssl));
 
@@ -1156,11 +1170,35 @@ openssl_app_verify_cb (int preverify_ok __clib_unused, X509_STORE_CTX *x509_ctx 
   return 1;
 }
 
+static size_t
+openssl_parse_ip_literal (const char *hostname, unsigned char *address)
+{
+  if (!hostname)
+    return 0;
+  if (inet_pton (AF_INET, hostname, address) == 1)
+    return sizeof (struct in_addr);
+  if (inet_pton (AF_INET6, hostname, address) == 1)
+    return sizeof (struct in6_addr);
+  return 0;
+}
+
 static int
-openssl_client_set_verify (tls_ctx_t *ctx)
+openssl_client_configure_peer (tls_ctx_t *ctx)
 {
   openssl_ctx_t *oc = (openssl_ctx_t *) ctx;
+  const char *hostname = (const char *) ctx->srv_hostname;
+  unsigned char address[sizeof (struct in6_addr)];
+  size_t address_len = openssl_parse_ip_literal (hostname, address);
   int (*verify_cb) (int, X509_STORE_CTX *) = 0;
+
+  if (hostname && hostname[0] && !address_len && !SSL_set_tlsext_host_name (oc->ssl, hostname))
+    {
+      TLS_DBG (1, "Couldn't set SNI hostname");
+      return -1;
+    }
+
+  if (!ctx->verify_cfg)
+    return 0;
 
   if (ctx->verify_cfg & (TLS_VERIFY_F_HOSTNAME | TLS_VERIFY_F_HOSTNAME_STRICT))
     {
@@ -1177,10 +1215,15 @@ openssl_client_set_verify (tls_ctx_t *ctx)
 
       if (ctx->verify_cfg & TLS_VERIFY_F_HOSTNAME)
 	{
-	  if (!X509_VERIFY_PARAM_set1_host (
-		param, (const char *) ctx->srv_hostname, 0))
+	  int rv = 0;
+
+	  if (address_len)
+	    rv = X509_VERIFY_PARAM_set1_ip (param, address, address_len);
+	  else if (hostname && hostname[0])
+	    rv = X509_VERIFY_PARAM_set1_host (param, hostname, 0);
+	  if (!rv)
 	    {
-	      TLS_DBG (1, "Couldn't set hostname for verification");
+	      TLS_DBG (1, "Couldn't set peer identity for verification");
 	      return -1;
 	    }
 	}
@@ -1234,20 +1277,8 @@ openssl_ctx_init_client (tls_ctx_t *ctx)
 	}
     }
 
-  if (!SSL_set_tlsext_host_name (oc->ssl, (const char *) ctx->srv_hostname))
-    {
-      TLS_DBG (1, "Couldn't set hostname");
-      return -1;
-    }
-
-  if (ctx->verify_cfg)
-    {
-      if (openssl_client_set_verify (ctx))
-	{
-	  TLS_DBG (1, "ERROR: setting verify flags failed");
-	  return -1;
-	}
-    }
+  if (openssl_client_configure_peer (ctx))
+    return -1;
 
   /* Configure a ckpair index only if non-default/test provided */
   if (ctx->ckpair_index)
@@ -1311,6 +1342,8 @@ openssl_ctx_init_client (tls_ctx_t *ctx)
       if (err != SSL_ERROR_WANT_WRITE)
 	break;
     }
+  if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
+    openssl_dtls_timer_update (oc);
 
   TLS_DBG (2, "tls state for [%u]%u is %s", ctx->c_thread_index,
 	   oc->openssl_ctx_index, SSL_state_string_long (oc->ssl));
@@ -1601,6 +1634,8 @@ openssl_server_async_cert_cb (app_crypto_async_reply_t *reply)
       if (err != SSL_ERROR_WANT_WRITE)
 	break;
     }
+  if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
+    openssl_dtls_timer_update (oc);
 
   return;
 
@@ -1713,6 +1748,8 @@ openssl_ctx_init_server (tls_ctx_t * ctx)
       if (err != SSL_ERROR_WANT_WRITE)
 	break;
     }
+  if (ctx->tls_type == TRANSPORT_PROTO_DTLS)
+    openssl_dtls_timer_update (oc);
 
   TLS_DBG (2, "tls state for [%u]%u is %s", ctx->c_thread_index,
 	   oc->openssl_ctx_index, SSL_state_string_long (oc->ssl));
@@ -1860,7 +1897,7 @@ openssl_tls_ctx_attribute (tls_ctx_t *ctx, u8 is_get,
 		attr->tls_peer_cert.flags |= TLS_CERT_F_LEAF;
 	      }
 	  }
-	else if (requested & TLS_CERT_F_CHAIN)
+	if (requested & TLS_CERT_F_CHAIN)
 	  {
 	    STACK_OF (X509) *chain = SSL_get_peer_cert_chain (oc->ssl);
 	    if (chain && sk_X509_num (chain) > 0)
@@ -2078,6 +2115,7 @@ tls_openssl_init (vlib_main_t * vm)
   vec_validate (om->tx_bufs, num_threads - 1);
   vec_validate (om->default_client_ssl_ctx, num_threads - 1);
   vec_validate (om->default_dtls_client_ssl_ctx, num_threads - 1);
+  vec_validate (om->timers, num_threads - 1);
 
   for (i = 0; i < num_threads; i++)
     {

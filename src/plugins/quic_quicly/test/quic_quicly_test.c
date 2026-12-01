@@ -3,6 +3,7 @@
  */
 
 #include <quic_quicly/quic_quicly.h>
+#include <quic/quic_timer.h>
 #include <vnet/session/application.h>
 #include <vpp/app/version.h>
 
@@ -18,6 +19,92 @@
 	}                                                                                          \
     }                                                                                              \
   while (0)
+
+static int
+quicly_test_certificates (vlib_main_t *vm)
+{
+  static const char pem[] = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"
+			    "-----BEGIN CERTIFICATE-----\nBAUGBw==\n-----END CERTIFICATE-----\n";
+  static const u8 payload[] = { 4, 5, 6, 7 };
+  static const char invalid[] = "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n";
+  typeof (ptls_load_certificate_chain) *load_chain;
+  typeof (ptls_assign_certificate_chain) *assign_chain;
+  typeof (ptls_free_certificate_chain) *free_chain;
+  quic_quicly_ptls_cert_list_t *cached = NULL;
+  quic_quicly_ptls_cert_list_t *first_chain = NULL, *second_chain = NULL;
+  ptls_context_t first = {}, second = {};
+  u8 *malformed = NULL;
+  int res = 0;
+
+  load_chain = vlib_get_plugin_symbol ("quic_quicly_plugin.so", "ptls_load_certificate_chain");
+  assign_chain = vlib_get_plugin_symbol ("quic_quicly_plugin.so", "ptls_assign_certificate_chain");
+  free_chain = vlib_get_plugin_symbol ("quic_quicly_plugin.so", "ptls_free_certificate_chain");
+  QUICLY_TEST (load_chain && assign_chain && free_chain, "certificate fixture symbols loaded");
+  cached = load_chain (pem, sizeof (pem) - 1);
+  QUICLY_TEST (cached && cached->count == 2 && cached->ref_count == 1,
+	       "cache owns one reference to both certificates");
+  assign_chain (&second, cached);
+  second_chain = cached;
+  QUICLY_TEST (cached->ref_count == 2, "overlapping context retains the chain");
+  for (u32 i = 0; i < 8; i++)
+    {
+      assign_chain (&first, cached);
+      first_chain = cached;
+      QUICLY_TEST (cached->ref_count == 3, "reconnect retains the chain");
+      QUICLY_TEST (first.certificates.count == cached->count &&
+		     second.certificates.count == cached->count &&
+		     first.certificates.list == cached->certs &&
+		     first.certificates.list == second.certificates.list,
+		   "contexts share the cached iovec array");
+      for (size_t j = 0; j < cached->count; j++)
+	{
+	  QUICLY_TEST (first.certificates.list[j].len == cached->certs[j].len &&
+			 !memcmp (first.certificates.list[j].base, cached->certs[j].base,
+				  cached->certs[j].len),
+		       "reconnect certificate bytes match the cache");
+	  QUICLY_TEST (first.certificates.list[j].base == cached->certs[j].base &&
+			 first.certificates.list[j].base == second.certificates.list[j].base,
+		       "contexts share the cached DER payloads");
+	}
+      free_chain (first_chain);
+      first_chain = NULL;
+      QUICLY_TEST (cached->ref_count == 2, "context teardown releases one reference");
+      QUICLY_TEST (second.certificates.list[1].len == sizeof (payload) &&
+		     !memcmp (second.certificates.list[1].base, payload, sizeof (payload)),
+		   "overlapping context survives reconnect teardown");
+    }
+  free_chain (cached);
+  cached = NULL;
+  QUICLY_TEST (second_chain->ref_count == 1 &&
+		 second.certificates.list[1].len == sizeof (payload) &&
+		 !memcmp (second.certificates.list[1].base, payload, sizeof (payload)),
+	       "active context survives cache removal");
+  assign_chain (&first, second_chain);
+  first_chain = second_chain;
+  QUICLY_TEST (first_chain->ref_count == 2, "surviving context can share the chain");
+  free_chain (second_chain);
+  second_chain = NULL;
+  QUICLY_TEST (first_chain->ref_count == 1 &&
+		 !memcmp (first.certificates.list[1].base, payload, sizeof (payload)),
+	       "final context retains the payloads until its release");
+  free_chain (first_chain);
+  first_chain = NULL;
+
+  /* A parse failure after valid certificates must release those payloads too. */
+  malformed = format (0, "%s%s", pem, invalid);
+  cached = load_chain ((char *) malformed, vec_len (malformed));
+  QUICLY_TEST (!cached, "malformed chain after valid certificates is rejected");
+
+done:
+  if (free_chain)
+    {
+      free_chain (first_chain);
+      free_chain (second_chain);
+      free_chain (cached);
+    }
+  vec_free (malformed);
+  return res;
+}
 
 static int
 quicly_test_stream_close (vlib_main_t *vm, quic_quicly_main_t *qqm,
@@ -85,6 +172,12 @@ quicly_test_stream_close (vlib_main_t *vm, quic_quicly_main_t *qqm,
       QUICLY_TEST (ctx->flags & QUIC_F_STREAM_TX_CLOSED, "stream TX is marked closed");
       QUICLY_TEST (session->session_state == SESSION_STATE_TRANSPORT_CLOSING,
 		   "session waits for application acknowledgment");
+      /* App can shut down either direction before it acks the close */
+      engine->proto_on_half_close (ctx_index, thread_index, 0 /* is_rx */);
+      engine->proto_on_half_close (ctx_index, thread_index, 1 /* is_rx */);
+      QUICLY_TEST (pool_elts (worker->ctx_pool) == 1 &&
+		     !(ctx->flags & (QUIC_F_APP_CLOSED_TX | QUIC_F_APP_CLOSED_RX)),
+		   "half-close after engine destruction is ignored");
       /* Session-layer notification ordering is covered by HST. Mark its
        * acknowledgment delivered before exercising transport ownership. */
       session->session_state = SESSION_STATE_TRANSPORT_DELETED;
@@ -103,16 +196,512 @@ done:
   return res;
 }
 
+static int
+quicly_test_stream_reset (vlib_main_t *vm, quic_quicly_main_t *qqm,
+			  const quicly_stream_callbacks_t *callbacks,
+			  const quic_engine_vft_t *engine)
+{
+  static const struct
+  {
+    const char *name;
+    u64 stream_id;
+    u8 reset_rx;
+    u8 after_fin;
+    u8 no_reset;
+    u8 tx_shutdown;
+    u8 pending_tx;
+  } tests[] = {
+    { "bidi RESET_STREAM", 0, 1, 0 },
+    { "bidi STOP_SENDING", 0, 0, 0 },
+    { "bidi STOP_SENDING after FIN", 0, 0, 1 },
+    { "bidi RESET_STREAM after TX shutdown", 0, 1, 0, 0, 1, 0 },
+    { "bidi RESET_STREAM with TX awaiting acknowledgment", 0, 1, 0, 0, 1, 1 },
+    { "uni RESET_STREAM", 3, 1, 0 },
+    { "uni STOP_SENDING", 2, 0, 0 },
+    { "destroy before app close", 0, 0, 0, 1 },
+    { "destroy before app reset", 0, 1, 0, 1 },
+  };
+  quic_main_t *qm = qqm->qm;
+  app_worker_t *app_wrk = application_get_default_worker (application_get (qm->app_index));
+  u32 thread_index = vlib_get_thread_index ();
+  quic_worker_ctx_t *worker = &qm->wrk_ctx[thread_index];
+  session_event_t *saved_events = app_wrk->wrk_evts[thread_index];
+  u8 saved_builtin = app_wrk->app_is_builtin;
+  i64 saved_streams = qqm->worker_stats[thread_index].n_streams;
+  struct _st_quicly_conn_public_t conn = {};
+  svm_fifo_shared_t shared = { .size = 4096 };
+  svm_fifo_t fifo = { .shr = &shared };
+  quicly_stream_t stream = {};
+  session_t *session = 0;
+  quic_ctx_t *ctx;
+  u32 ctx_index = ~0;
+  session_event_t event;
+  transport_endpt_attr_t attr;
+  int res = 0;
+
+  /* As in rx-fin, the CLI barrier isolates this worker's notifications. Drain
+   * them here so no real application callback sees the synthetic sessions. */
+  app_wrk->wrk_evts[thread_index] = 0;
+  session_main.wrk[thread_index].vm = vm;
+  for (u32 builtin = 0; builtin < 2; builtin++)
+    for (u32 i = 0; i < ARRAY_LEN (tests); i++)
+      {
+	u8 auto_delete = builtin && !tests[i].no_reset;
+	u64 error_code = tests[i].no_reset ? 0 : 0xface;
+	vlib_cli_output (vm, "%s app: %s", builtin ? "builtin" : "external", tests[i].name);
+	app_wrk->app_is_builtin = builtin;
+	session = session_alloc (thread_index);
+	ctx_index = quic_ctx_alloc (qm, thread_index);
+	ctx = pool_elt_at_index (worker->ctx_pool, ctx_index);
+	ctx->c_c_index = ctx_index;
+	ctx->c_s_index = session->session_index;
+	ctx->c_proto = TRANSPORT_PROTO_QUIC;
+	ctx->c_flags = TRANSPORT_CONNECTION_F_NO_LOOKUP;
+	ctx->flags = QUIC_F_IS_STREAM;
+	if (tests[i].tx_shutdown)
+	  ctx->flags |= QUIC_F_APP_CLOSED_TX;
+	shared.head = 0;
+	shared.tail = tests[i].pending_tx ? 4 : 0;
+	ctx->udp_session_handle = 42;
+	stream =
+	  (quicly_stream_t) { .conn = (quicly_conn_t *) &conn, .stream_id = tests[i].stream_id };
+	stream.data = clib_mem_alloc (sizeof (quic_stream_data_t));
+	clib_memset (stream.data, 0, sizeof (quic_stream_data_t));
+	((quic_stream_data_t *) stream.data)->ctx_id = ctx_index;
+	((quic_stream_data_t *) stream.data)->thread_index = thread_index;
+	ctx->stream = &stream;
+	session->connection_index = ctx_index;
+	session->session_type = session_type_from_proto_and_ip (TRANSPORT_PROTO_QUIC, 1);
+	session->session_state = SESSION_STATE_READY;
+	session->app_wrk_index = app_wrk->wrk_index;
+	session->tx_fifo = &fifo;
+	qqm->worker_stats[thread_index].n_streams = 1;
+	if (tests[i].after_fin)
+	  {
+	    /* No ranges and eos == 0 represent a completed receive side. */
+	    callbacks->on_receive (&stream, 0, 0, 0);
+	    QUICLY_TEST (clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 1,
+			 "FIN queues receive EOF before the reset");
+	    clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	    QUICLY_TEST (event.event_type == SESSION_CTRL_EVT_DISCONNECTED,
+			 "FIN reports half-close");
+	  }
+	if (!tests[i].no_reset)
+	  {
+	    if (tests[i].reset_rx)
+	      callbacks->on_receive_reset (&stream,
+					   QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (error_code));
+	    else
+	      callbacks->on_send_stop (&stream,
+				       QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (error_code));
+	  }
+	QUICLY_TEST (!!(ctx->c_flags & TRANSPORT_CONNECTION_F_ERROR) == !tests[i].no_reset &&
+		       ctx->app_err_code == error_code,
+		     "only a peer reset records a terminal error, including after receive EOF");
+	callbacks->on_destroy (&stream, 0);
+	stream.data = 0;
+	QUICLY_TEST (!pool_is_free_index (worker->ctx_pool, ctx_index),
+		     "stream context survives destruction until application notifications finish");
+	QUICLY_TEST (!ctx->stream && ctx->udp_session_handle == SESSION_INVALID_HANDLE &&
+		       (ctx->flags & QUIC_F_STREAM_TX_CLOSED),
+		     "destroyed engine stream is detached from the retained context");
+	QUICLY_TEST (qqm->worker_stats[thread_index].n_streams == 0,
+		     "stream destruction decrements the engine count once");
+	QUICLY_TEST (session->session_state == (auto_delete ? SESSION_STATE_TRANSPORT_DELETED :
+							      SESSION_STATE_TRANSPORT_CLOSING),
+		     "builtin error closes fully; other destruction waits for confirmation");
+	if (!tests[i].after_fin)
+	  {
+	    QUICLY_TEST (clib_fifo_elts (app_wrk->wrk_evts[thread_index]) != 0,
+			 "stream close or reset notification is queued");
+	    clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	    QUICLY_TEST (event.event_type == (tests[i].no_reset ? SESSION_CTRL_EVT_DISCONNECTED :
+								  SESSION_CTRL_EVT_RESET),
+			 "close or reset precedes full closure and cleanup");
+	  }
+	if (auto_delete)
+	  {
+	    QUICLY_TEST (clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 2,
+			 "builtin gets full closure and deferred transport cleanup");
+	    clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	    QUICLY_TEST (event.event_type == SESSION_CTRL_EVT_TRANSPORT_CLOSED,
+			 "full closure is delivered even when FIN suppressed reset notification");
+	  }
+	else
+	  QUICLY_TEST (clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 0,
+		       "notification delivery can wait for application confirmation");
+	attr = (transport_endpt_attr_t) { .type = TRANSPORT_ENDPT_ATTR_APP_PROTO_ERR_CODE };
+	QUICLY_TEST (!session_transport_attribute (session, 1 /* is_get */, &attr) &&
+		       attr.app_proto_err_code == error_code,
+		     "application can query the peer error after notification delivery");
+	if (!auto_delete)
+	  {
+	    /* Model session-node handing the application's close confirmation to
+	     * the transport, after all error queries have completed. */
+	    session->session_state = SESSION_STATE_APP_CLOSED;
+	    if (tests[i].reset_rx)
+	      engine->proto_on_reset (ctx_index, thread_index);
+	    else
+	      engine->proto_on_close (ctx_index, thread_index);
+	    QUICLY_TEST (!pool_is_free_index (worker->ctx_pool, ctx_index),
+			 "close confirmation retains context for queued callbacks");
+	    QUICLY_TEST (
+	      clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 3,
+	      "confirmation queues full closure, transport cleanup, and session cleanup");
+	    clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	    QUICLY_TEST (event.event_type == SESSION_CTRL_EVT_TRANSPORT_CLOSED,
+			 "full-close callback precedes cleanup after confirmation");
+	  }
+	u32 pending_events = clib_fifo_elts (app_wrk->wrk_evts[thread_index]);
+	engine->proto_on_close (ctx_index, thread_index);
+	engine->proto_on_reset (ctx_index, thread_index);
+	QUICLY_TEST (!pool_is_free_index (worker->ctx_pool, ctx_index) &&
+		       clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == pending_events,
+		     "repeated close/reset does not free context or queue duplicate cleanup");
+	attr = (transport_endpt_attr_t) { .type = TRANSPORT_ENDPT_ATTR_APP_PROTO_ERR_CODE };
+	QUICLY_TEST (!session_transport_attribute (session, 1 /* is_get */, &attr) &&
+		       attr.app_proto_err_code == error_code,
+		     "queued full-close callback can still read the application error");
+	clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	QUICLY_TEST (event.event_type == SESSION_CTRL_EVT_CLEANUP &&
+		       event.as_u64[0] >> 32 == SESSION_CLEANUP_TRANSPORT && event.as_u64[1],
+		     "transport cleanup carries the deferred context destructor");
+	transport_cleanup_cb ((void *) event.as_u64[1], session_get_transport (session));
+	QUICLY_TEST (pool_is_free_index (worker->ctx_pool, ctx_index),
+		     "transport cleanup releases the context after all earlier notifications");
+	if (!auto_delete)
+	  {
+	    clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	    QUICLY_TEST (event.event_type == SESSION_CTRL_EVT_CLEANUP &&
+			   event.as_u64[0] >> 32 == SESSION_CLEANUP_SESSION,
+			 "session cleanup follows transport cleanup");
+	  }
+	engine->proto_on_close (ctx_index, thread_index);
+	engine->proto_on_reset (ctx_index, thread_index);
+	QUICLY_TEST (pool_is_free_index (worker->ctx_pool, ctx_index) &&
+		       clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 0 &&
+		       qqm->worker_stats[thread_index].n_streams == 0,
+		     "late confirmations do not free again, notify again, or change stream counts");
+	ctx_index = ~0;
+	session_free (session);
+	session = 0;
+	clib_fifo_free (app_wrk->wrk_evts[thread_index]);
+      }
+
+done:
+  if (stream.data)
+    clib_mem_free (stream.data);
+  if (ctx_index != ~0 && !pool_is_free_index (worker->ctx_pool, ctx_index))
+    quic_ctx_free (qm, pool_elt_at_index (worker->ctx_pool, ctx_index));
+  if (session)
+    session_free (session);
+  clib_fifo_free (app_wrk->wrk_evts[thread_index]);
+  app_wrk->wrk_evts[thread_index] = saved_events;
+  app_wrk->app_is_builtin = saved_builtin;
+  qqm->worker_stats[thread_index].n_streams = saved_streams;
+  return res;
+}
+
 typedef struct
 {
   quicly_update_open_count_t super;
   i64 count;
 } quicly_test_conn_count_t;
 
+typedef struct
+{
+  quicly_stream_open_t super;
+  quic_stream_data_t data;
+} quicly_test_credit_stream_t;
+
+static void
+quicly_test_credit_destroy (quicly_stream_t *stream, quicly_error_t error)
+{
+}
+
+static quicly_error_t
+quicly_test_credit_open (quicly_stream_open_t *self, quicly_stream_t *stream)
+{
+  static const quicly_stream_callbacks_t callbacks = { .on_destroy = quicly_test_credit_destroy };
+  stream->data = &((quicly_test_credit_stream_t *) self)->data;
+  stream->callbacks = &callbacks;
+  return 0;
+}
+
 static void
 quicly_test_conn_count (quicly_update_open_count_t *self, ssize_t delta)
 {
   ((quicly_test_conn_count_t *) self)->count += delta;
+}
+
+typedef struct
+{
+  quicly_now_t super;
+  int64_t now;
+} quicly_test_clock_t;
+
+static int64_t
+quicly_test_now (quicly_now_t *self)
+{
+  return ((quicly_test_clock_t *) self)->now;
+}
+
+static int
+quicly_test_connection_close (vlib_main_t *vm, const quic_engine_vft_t *engine)
+{
+  quicly_context_t *spec, context;
+  ptls_context_t tls = {};
+  ptls_get_time_t *get_time;
+  typeof (quicly_connect) *connect;
+  typeof (quicly_close) *close_conn;
+  typeof (quicly_send) *send;
+  typeof (quicly_get_first_timeout) *first_timeout;
+  typeof (quicly_free) *free_conn;
+  typeof (quicly_amend_ptls_context) *amend;
+  quicly_test_conn_count_t count = { .super = { quicly_test_conn_count } };
+  quicly_test_credit_stream_t opened = { .super = { quicly_test_credit_open } };
+  quicly_test_clock_t clock = { .super = { quicly_test_now }, .now = 1000 };
+  quicly_cid_plaintext_t cid = {};
+  struct sockaddr_in peer = { .sin_family = AF_INET,
+			      .sin_port = 1234,
+			      .sin_addr.s_addr = clib_host_to_net_u32 (0x7f000001) };
+  quicly_conn_t *conn = NULL;
+  quicly_stream_t *stream = NULL;
+  quic_stream_data_t *data = NULL;
+  quicly_address_t dest, src;
+  struct iovec packets[10];
+  u8 buf[10 * QUIC_MAX_PACKET_SIZE];
+  size_t num_packets;
+  int res = 0;
+
+#define CLOSE_SYMBOL(symbol) vlib_get_plugin_symbol ("quic_quicly_plugin.so", #symbol)
+  spec = CLOSE_SYMBOL (quicly_spec_context);
+  connect = CLOSE_SYMBOL (quicly_connect);
+  close_conn = CLOSE_SYMBOL (quicly_close);
+  send = CLOSE_SYMBOL (quicly_send);
+  first_timeout = CLOSE_SYMBOL (quicly_get_first_timeout);
+  free_conn = CLOSE_SYMBOL (quicly_free);
+  amend = CLOSE_SYMBOL (quicly_amend_ptls_context);
+  tls.random_bytes = CLOSE_SYMBOL (ptls_openssl_random_bytes);
+  tls.key_exchanges = CLOSE_SYMBOL (ptls_openssl_key_exchanges);
+  tls.cipher_suites = CLOSE_SYMBOL (ptls_openssl_cipher_suites);
+  get_time = CLOSE_SYMBOL (ptls_get_time);
+#undef CLOSE_SYMBOL
+  QUICLY_TEST (spec && connect && close_conn && send && first_timeout && free_conn && amend &&
+		 tls.random_bytes && tls.key_exchanges && tls.cipher_suites && get_time,
+	       "connection close fixture symbols loaded");
+  tls.get_time = get_time;
+  amend (&tls);
+  context = *spec;
+  context.tls = &tls;
+  context.now = &clock.super;
+  context.update_open_count = &count.super;
+  context.stream_open = &opened.super;
+
+  for (u8 is_unidir = 0; is_unidir < 2; is_unidir++)
+    {
+      QUICLY_TEST (connect (&conn, &context, "localhost", (void *) &peer, NULL, &cid,
+			    ptls_iovec_init (NULL, 0), NULL, NULL, NULL) == 0,
+		   "real connection created before close");
+      QUICLY_TEST (engine->connect_stream (conn, (void **) &stream, &data, is_unidir) == 0 &&
+		     stream && data == &opened.data && quicly_num_streams (conn) == 1,
+		   "live connection permits stream creation");
+      QUICLY_TEST (close_conn (conn, 0, "connection close test") == 0, "connection enters closing");
+      for (u32 sent_close = 0; sent_close < 2; sent_close++)
+	{
+	  /* Model the deferred HTTP/3 accept both before and after the first
+	   * close send. It must never resurrect a stream on this connection. */
+	  stream = NULL;
+	  data = NULL;
+	  QUICLY_TEST (engine->connect_stream (conn, (void **) &stream, &data, is_unidir) ==
+			   SESSION_E_NOSESSION &&
+			 !stream && !data,
+		       "deferred accept cannot open a stream on a closing connection");
+	  QUICLY_TEST (quicly_num_streams (conn) == 1 - sent_close,
+		       "rejected stream open preserves the engine stream count");
+	  num_packets = ARRAY_LEN (packets);
+	  if (!sent_close)
+	    {
+	      QUICLY_TEST (send (conn, &dest, &src, packets, &num_packets, buf, sizeof (buf)) ==
+			       0 &&
+			     num_packets > 0 && quicly_num_streams (conn) == 0,
+			   "first close send destroys the existing stream");
+	      clock.now = first_timeout (conn);
+	      QUICLY_TEST (clock.now != INT64_MAX, "closing expiry is scheduled");
+	    }
+	  else
+	    QUICLY_TEST (send (conn, &dest, &src, packets, &num_packets, buf, sizeof (buf)) ==
+			     QUICLY_ERROR_FREE_CONNECTION &&
+			   num_packets == 0,
+			 "closing timer expires without live streams or an abort");
+	}
+      free_conn (conn);
+      conn = NULL;
+      QUICLY_TEST (count.count == 0, "closed engine connection is released once");
+    }
+
+done:
+  if (conn && free_conn)
+    free_conn (conn);
+  return res;
+}
+
+static int
+quicly_test_rx_credit (vlib_main_t *vm, quic_quicly_main_t *qqm,
+		       const quicly_stream_callbacks_t *callbacks, const quic_engine_vft_t *engine)
+{
+  fifo_segment_main_t fsm = {};
+  fifo_segment_create_args_t args = { .segment_type = SSVM_SEGMENT_PRIVATE,
+				      .segment_size = 1 << 20,
+				      .segment_name = "quicly-rx-credit" };
+  fifo_segment_t *fs = NULL;
+  svm_fifo_t *txf = NULL;
+  quicly_context_t *spec, context;
+  ptls_context_t tls = {};
+  ptls_get_time_t *get_time;
+  typeof (quicly_connect) *connect;
+  typeof (quicly_open_stream) *open_stream;
+  typeof (quicly_recvstate_update) *receive;
+  typeof (quicly_free) *free_conn;
+  typeof (quicly_amend_ptls_context) *amend;
+  typeof (tw_timer_wheel_init_quic_twslov) *wheel_init;
+  typeof (tw_timer_wheel_free_quic_twslov) *wheel_free;
+  typeof (quic_conn_tx_timer_stop) *stop_timer;
+  quicly_test_credit_stream_t opened = { .super = { quicly_test_credit_open } };
+  quicly_cid_plaintext_t cid = {};
+  struct sockaddr_in peer = { .sin_family = AF_INET,
+			      .sin_port = 1234,
+			      .sin_addr.s_addr = clib_host_to_net_u32 (0x7f000001) };
+  quicly_conn_t *conn = NULL;
+  quicly_stream_t *stream;
+  session_t *session = NULL;
+  svm_fifo_shared_t shared = { .size = 4096 };
+  svm_fifo_t fifo = { .shr = &shared };
+  u8 emitted[4];
+  u32 thread = vlib_get_thread_index (), parent_index = ~0, stream_index = ~0;
+  quic_worker_ctx_t *wc = &qqm->qm->wrk_ctx[thread];
+  quic_ctx_t *parent, *child;
+  u8 wheel_ready = 0;
+  int res = 0;
+
+#define CREDIT_SYMBOL(symbol) vlib_get_plugin_symbol ("quic_quicly_plugin.so", #symbol)
+  spec = CREDIT_SYMBOL (quicly_spec_context);
+  connect = CREDIT_SYMBOL (quicly_connect);
+  open_stream = CREDIT_SYMBOL (quicly_open_stream);
+  receive = CREDIT_SYMBOL (quicly_recvstate_update);
+  free_conn = CREDIT_SYMBOL (quicly_free);
+  amend = CREDIT_SYMBOL (quicly_amend_ptls_context);
+  tls.random_bytes = CREDIT_SYMBOL (ptls_openssl_random_bytes);
+  tls.key_exchanges = CREDIT_SYMBOL (ptls_openssl_key_exchanges);
+  tls.cipher_suites = CREDIT_SYMBOL (ptls_openssl_cipher_suites);
+  get_time = CREDIT_SYMBOL (ptls_get_time);
+#undef CREDIT_SYMBOL
+  wheel_init = vlib_get_plugin_symbol ("quic_plugin.so", "tw_timer_wheel_init_quic_twslov");
+  wheel_free = vlib_get_plugin_symbol ("quic_plugin.so", "tw_timer_wheel_free_quic_twslov");
+  stop_timer = vlib_get_plugin_symbol ("quic_plugin.so", "quic_conn_tx_timer_stop");
+  QUICLY_TEST (spec && connect && open_stream && receive && free_conn && amend &&
+		 tls.random_bytes && tls.key_exchanges && tls.cipher_suites && get_time &&
+		 wheel_init && wheel_free && stop_timer,
+	       "RX credit fixture symbols loaded");
+  tls.get_time = get_time;
+  amend (&tls);
+  context = *spec;
+  context.tls = &tls;
+  context.stream_open = &opened.super;
+  context.transport_params.max_stream_data.bidi_local = shared.size;
+  QUICLY_TEST (connect (&conn, &context, "localhost", (void *) &peer, NULL, &cid,
+			ptls_iovec_init (NULL, 0), NULL, NULL, NULL) == 0,
+	       "RX credit engine connection created");
+  QUICLY_TEST (open_stream (conn, &stream, 0) == 0, "RX credit stream created");
+  fifo_segment_main_init (&fsm, 0);
+  QUICLY_TEST (fifo_segment_create (&fsm, &args) == 0, "RX credit FIFO segment created");
+  fs = fifo_segment_get_segment (&fsm, args.new_segment_indices[0]);
+  txf = fifo_segment_alloc_fifo_w_slice (fs, 0, 4096, FIFO_SEGMENT_TX_FIFO);
+  QUICLY_TEST (txf != NULL, "RX credit TX FIFO allocated");
+  parent_index = quic_ctx_alloc (qqm->qm, thread);
+  stream_index = quic_ctx_alloc (qqm->qm, thread);
+  parent = pool_elt_at_index (wc->ctx_pool, parent_index);
+  child = pool_elt_at_index (wc->ctx_pool, stream_index);
+  parent->conn = conn;
+  parent->conn_state = QUIC_CONN_STATE_HANDSHAKE;
+  parent->c_s_index = QUIC_SESSION_INVALID;
+  child->stream = stream;
+  child->quic_connection_ctx_id = parent_index;
+  session = session_alloc (thread);
+  session->connection_index = stream_index;
+  session->rx_fifo = &fifo;
+  session->tx_fifo = txf;
+  child->c_s_index = session->session_index;
+  child->flags = QUIC_F_IS_STREAM | QUIC_F_STREAM_TX_DRAINED;
+  opened.data.ctx_id = stream_index;
+  opened.data.thread_index = thread;
+  wheel_init (&wc->timer_wheel, NULL, QUIC_TIMER_INTERVAL, ~0);
+  wheel_ready = 1;
+  wc->time_now = tls.get_time->cb (tls.get_time);
+  for (u32 i = 0; i < 4; i++)
+    {
+      size_t length = shared.size;
+      if (i == 1)
+	{
+	  QUICLY_TEST (svm_fifo_enqueue (txf, 4, (u8 *) "data") == 4, "first TX data queued");
+	  QUICLY_TEST (engine->stream_tx (child, session) == 1 &&
+			 !(child->flags & QUIC_F_STREAM_TX_DRAINED),
+		       "first write leaves the drained state");
+	  stop_timer (wc, parent);
+	}
+      else if (i == 2)
+	{
+	  size_t emitted_len = sizeof (emitted);
+	  int wrote_all = 0;
+	  callbacks->on_send_emit (stream, 0, emitted, &emitted_len, &wrote_all);
+	  QUICLY_TEST (emitted_len == 4 && wrote_all && !memcmp (emitted, "data", 4) &&
+			 (child->flags & QUIC_F_STREAM_TX_DRAINED),
+		       "emitting all TX data restores the drained state");
+	  callbacks->on_send_shift (stream, emitted_len);
+	}
+      else if (i == 3)
+	{
+	  engine->proto_on_half_close (stream_index, thread, 0 /* is_rx */);
+	  QUICLY_TEST ((child->flags & QUIC_F_APP_CLOSED_TX) &&
+			 (child->flags & QUIC_F_STREAM_TX_DRAINED),
+		       "TX shutdown preserves the drained state");
+	  stop_timer (wc, parent);
+	}
+      QUICLY_TEST (receive (&stream->recvstate, stream->recvstate.data_off, &length, 0, 32) == 0,
+		   "RX credit data received");
+      opened.data.app_rx_data_len = length; /* The application drained the FIFO. */
+      engine->ack_rx_data (session);
+      QUICLY_TEST (stream->recvstate.data_off == (i + 1) * shared.size,
+		   "application consumption advances the receive window");
+      if (i == 1)
+	QUICLY_TEST (parent->timers[QUIC_TIMER_TX] == QUIC_TIMER_HANDLE_INVALID,
+		     "active TX avoids an RX credit timer update");
+      else
+	QUICLY_TEST (parent->timers[QUIC_TIMER_TX] != QUIC_TIMER_HANDLE_INVALID,
+		     "idle RX credit rearms TX before first write, after drain and after shutdown");
+      stop_timer (wc, parent);
+    }
+done:
+  if (conn)
+    free_conn (conn);
+  if (wheel_ready)
+    {
+      wheel_free (&wc->timer_wheel);
+      clib_memset (&wc->timer_wheel, 0, sizeof (wc->timer_wheel));
+    }
+  if (session)
+    session_free (session);
+  if (stream_index != ~0)
+    quic_ctx_free (qqm->qm, pool_elt_at_index (wc->ctx_pool, stream_index));
+  if (parent_index != ~0)
+    quic_ctx_free (qqm->qm, pool_elt_at_index (wc->ctx_pool, parent_index));
+  if (txf)
+    fifo_segment_free_fifo (fs, txf);
+  if (fs)
+    fifo_segment_delete (&fsm, fs);
+  vec_free (args.new_segment_indices);
+  pool_free (fsm.segments);
+  return res;
 }
 
 static int
@@ -126,7 +715,7 @@ quicly_test_retired_rx (vlib_main_t *vm, quic_quicly_main_t *qqm, const quic_eng
   svm_fifo_t *fifo = NULL;
   quicly_context_t *spec, quicly_ctx;
   ptls_context_t tls = {};
-  ptls_get_time_t **get_time;
+  ptls_get_time_t *get_time;
   typeof (quicly_connect) *connect;
   typeof (quicly_amend_ptls_context) *amend;
   typeof (quicly_decode_packet) *decode;
@@ -159,7 +748,7 @@ quicly_test_retired_rx (vlib_main_t *vm, quic_quicly_main_t *qqm, const quic_eng
   QUICLY_TEST (spec && connect && amend && decode && tls.random_bytes && tls.key_exchanges &&
 		 tls.cipher_suites && get_time,
 	       "real engine fixture symbols loaded");
-  tls.get_time = *get_time;
+  tls.get_time = get_time;
   amend (&tls);
   quicly_ctx = *spec;
   quicly_ctx.tls = &tls;
@@ -214,7 +803,7 @@ quicly_test_retired_rx (vlib_main_t *vm, quic_quicly_main_t *qqm, const quic_eng
 	}
 
       /* A UDP dequeue event can still dispatch TX before UDP cleanup. */
-      engine->send_packets (ctx);
+      engine->send_packets (ctx, 0);
       QUICLY_TEST (!ctx->conn && count.count == 0 &&
 		     ctx->timers[QUIC_TIMER_TX] == QUIC_TIMER_HANDLE_INVALID,
 		   "late TX without an engine connection does not send or reschedule");
@@ -277,7 +866,7 @@ quicly_test_cancel_rx_complete (vlib_main_t *vm, quic_quicly_main_t *qqm,
 {
   quic_main_t *qm = qqm->qm;
   session_worker_t *sw = &session_main.wrk[thread_index];
-  session_event_t rx_evt, close_evt;
+  session_event_t half_close_evts[3], close_evt;
   session_evt_elt_t *head, *elt;
   struct _st_quicly_conn_public_t conn = {};
   quicly_stream_t stream = { .conn = (quicly_conn_t *) &conn };
@@ -310,18 +899,23 @@ quicly_test_cancel_rx_complete (vlib_main_t *vm, quic_quicly_main_t *qqm,
   QUICLY_TEST (session_transport_attribute (session, 0, &attr) < 0 && ctx->app_err_code_rx == 0x100,
 	       "invalid RX error code leaves the configured value intact");
   session_half_close (session, 1 /* is_rx */);
-  QUICLY_TEST ((session->flags & (SESSION_F_RX_READY | SESSION_F_TX_READY)) == SESSION_F_TX_READY,
-	       "RX half-close disables RX notifications and preserves TX readiness");
+  session_half_close (session, 0 /* is_rx */);
   session_half_close (session, 1 /* is_rx */);
-  head = clib_llist_elt (sw->event_elts, sw->ctrl_head);
-  elt = clib_llist_next (sw->event_elts, evt_list, head);
-  rx_evt = elt->evt;
-  clib_llist_remove (sw->event_elts, evt_list, elt);
-  clib_llist_put (sw->event_elts, elt);
-  QUICLY_TEST (rx_evt.event_type == SESSION_CTRL_EVT_HALF_CLOSE &&
-		 rx_evt.session_handle == session_handle (session) &&
-		 clib_llist_next (sw->event_elts, evt_list, head) == head,
-	       "RX half-close queues one event and repeated RX close queues none");
+  QUICLY_TEST (session->flags == SESSION_F_RX_READY,
+	       "queuing half-closes leaves session flags unchanged");
+  for (u32 i = 0; i < ARRAY_LEN (half_close_evts); i++)
+    {
+      head = clib_llist_elt (sw->event_elts, sw->ctrl_head);
+      elt = clib_llist_next (sw->event_elts, evt_list, head);
+      QUICLY_TEST (elt != head, "half-close event is queued");
+      half_close_evts[i] = elt->evt;
+      clib_llist_remove (sw->event_elts, evt_list, elt);
+      clib_llist_put (sw->event_elts, elt);
+      QUICLY_TEST (half_close_evts[i].event_type == SESSION_CTRL_EVT_HALF_CLOSE &&
+		     half_close_evts[i].session_handle == session_handle (session) &&
+		     half_close_evts[i].as_u64[1] == (i != 1),
+		   "queued RX/TX/RX half-closes retain their own direction");
+    }
   session_close (session);
   elt = clib_llist_next (sw->event_elts, evt_list, head);
   close_evt = elt->evt;
@@ -336,7 +930,7 @@ quicly_test_cancel_rx_complete (vlib_main_t *vm, quic_quicly_main_t *qqm,
   QUICLY_TEST (!session_transport_attribute (session, 0, &attr) && ctx->app_err_code_rx == 0x100,
 	       "a later reset error code does not overwrite the pending RX error code");
   /* No receive ranges and eos == 0 model a request already received through FIN. */
-  engine->proto_on_half_close (ctx_index, thread_index, !!(session->flags & SESSION_F_TX_READY));
+  engine->proto_on_half_close (ctx_index, thread_index, half_close_evts[0].as_u64[1]);
   tp_vfts[TRANSPORT_PROTO_QUIC].half_close (ctx_index, thread_index, 1 /* is_rx */);
   QUICLY_TEST (ctx->flags == (QUIC_F_IS_STREAM | QUIC_F_APP_CLOSED_RX),
 	       "receive cancellation preserves TX and session ownership");
@@ -354,6 +948,239 @@ done:
   quic_ctx_free (qm, ctx);
   session_free (session);
   return res ? clib_error_return (0, "receive cancellation test failed") : 0;
+}
+
+static int
+quicly_test_rx_fin (vlib_main_t *vm, quic_quicly_main_t *qqm,
+		    const quicly_stream_callbacks_t *callbacks, const quic_engine_vft_t *engine)
+{
+  static const struct
+  {
+    const char *name;
+    u32 body_len;
+    u8 tx_shutdown;
+    u8 pending_tx;
+    u8 fin_with_data;
+    u8 cancel_rx;
+    u8 stop_sending;
+  } tests[] = {
+    { "empty FIN with TX open", 0, 0, 0, 0, 0, 0 },
+    { "empty FIN after TX shutdown", 0, 1, 0, 0, 0, 0 },
+    { "DATA and FIN after TX shutdown", 4, 1, 0, 1, 0, 0 },
+    { "FIN with a full RX FIFO", 4096, 1, 0, 0, 0, 0 },
+    { "empty FIN with TX awaiting acknowledgment", 0, 1, 1, 0, 0, 0 },
+    { "DATA and FIN with TX awaiting acknowledgment", 4, 1, 1, 1, 0, 0 },
+    { "FIN after RX cancellation and TX shutdown", 0, 1, 0, 0, 1, 0 },
+    { "STOP_SENDING after TX shutdown before empty FIN", 0, 1, 0, 0, 0, 1 },
+    { "STOP_SENDING with TX awaiting acknowledgment before empty FIN", 0, 1, 1, 0, 0, 1 },
+    { "STOP_SENDING with TX awaiting acknowledgment before DATA and FIN", 4, 1, 1, 1, 0, 1 },
+  };
+  fifo_segment_main_t fsm = {};
+  fifo_segment_create_args_t args = { .segment_type = SSVM_SEGMENT_PRIVATE,
+				      .segment_size = 1 << 20,
+				      .segment_name = "quicly-rx-fin" };
+  quic_main_t *qm = qqm->qm;
+  app_worker_t *app_wrk = application_get_default_worker (application_get (qm->app_index));
+  u32 thread_index = vlib_get_thread_index ();
+  i64 saved_streams = qqm->worker_stats[thread_index].n_streams;
+  session_event_t *saved_events = app_wrk->wrk_evts[thread_index];
+  session_event_t event;
+  struct _st_quicly_conn_public_t conn = {};
+  quicly_stream_t stream = { .conn = (quicly_conn_t *) &conn };
+  quic_stream_data_t *data = 0;
+  quicly_range_t range = {};
+  fifo_segment_t *fs = 0;
+  svm_fifo_t *rxf = 0, *txf = 0;
+  session_t *session = 0;
+  quic_ctx_t *ctx = 0;
+  u32 ctx_index, n_events;
+  u8 body[4096], received[4096];
+  int res = 0;
+
+  /* The CLI barrier protects the real app worker while its event FIFO and the
+   * session/context pools are replaced. Inspect notifications without dispatching
+   * callbacks into the application's real sessions. */
+  app_wrk->wrk_evts[thread_index] = 0;
+  session_main.wrk[thread_index].vm = vm;
+  fifo_segment_main_init (&fsm, 0);
+  QUICLY_TEST (!fifo_segment_create (&fsm, &args), "FIN test FIFO segment created");
+  fs = fifo_segment_get_segment (&fsm, args.new_segment_indices[0]);
+  rxf = fifo_segment_alloc_fifo_w_slice (fs, 0, 4096, FIFO_SEGMENT_RX_FIFO);
+  txf = fifo_segment_alloc_fifo_w_slice (fs, 0, 4096, FIFO_SEGMENT_TX_FIFO);
+  QUICLY_TEST (rxf && txf, "FIN test FIFOs allocated");
+  session = session_alloc (thread_index);
+  session->rx_fifo = rxf;
+  session->tx_fifo = txf;
+  session->app_wrk_index = app_wrk->wrk_index;
+  session->session_type = session_type_from_proto_and_ip (TRANSPORT_PROTO_QUIC, 1);
+  ctx_index = quic_ctx_alloc (qm, thread_index);
+  ctx = pool_elt_at_index (qm->wrk_ctx[thread_index].ctx_pool, ctx_index);
+  ctx->c_c_index = ctx_index;
+  ctx->c_s_index = session->session_index;
+  ctx->c_proto = TRANSPORT_PROTO_QUIC;
+  session->connection_index = ctx_index;
+  for (u32 i = 0; i < sizeof (body); i++)
+    body[i] = (i * 17 + 3) & 0xff;
+
+  for (u32 i = 0; i < ARRAY_LEN (tests); i++)
+    {
+      vlib_cli_output (vm, "%s", tests[i].name);
+      stream = (quicly_stream_t) { .conn = (quicly_conn_t *) &conn };
+      data = clib_mem_alloc (sizeof (*data));
+      clib_memset (data, 0, sizeof (*data));
+      data->ctx_id = ctx_index;
+      data->thread_index = thread_index;
+      stream.data = data;
+      stream._recv_aux.window = 4096;
+      stream.recvstate.received.ranges = &range;
+      stream.recvstate.received.num_ranges = 1;
+      stream.recvstate.eos = UINT64_MAX;
+      range = (quicly_range_t) {};
+      stream.sendstate.final_size = tests[i].tx_shutdown ? 0 : UINT64_MAX;
+      ctx->flags = QUIC_F_IS_STREAM;
+      ctx->stream = &stream;
+      ctx->bytes_written = 0;
+      session->session_state = SESSION_STATE_READY;
+      session->flags = SESSION_F_RX_READY;
+      qqm->worker_stats[thread_index].n_streams = 1;
+      if (tests[i].tx_shutdown)
+	ctx->flags |= QUIC_F_APP_CLOSED_TX;
+      if (tests[i].pending_tx)
+	{
+	  QUICLY_TEST (svm_fifo_enqueue (txf, 4, body) == 4, "unacknowledged TX bytes queued");
+	  data->app_tx_data_len = 4;
+	  stream.sendstate.final_size = UINT64_MAX;
+	  ctx->flags &= ~QUIC_F_APP_CLOSED_TX;
+	  ctx->flags |= QUIC_F_STREAM_TX_DRAINED;
+	  engine->proto_on_half_close (ctx_index, thread_index, 0 /* is_rx */);
+	  QUICLY_TEST ((ctx->flags & QUIC_F_APP_CLOSED_TX) &&
+			 stream.sendstate.final_size == UINT64_MAX,
+		       "TX half-close waits for acknowledgment before sending FIN");
+	}
+      if (tests[i].cancel_rx)
+	ctx->flags |= QUIC_F_APP_CLOSED_RX;
+
+      if (tests[i].stop_sending)
+	{
+	  ctx->app_err_code = 0x999;
+	  callbacks->on_send_stop (&stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE (0x100));
+	  QUICLY_TEST (session->session_state == SESSION_STATE_READY &&
+			 clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 0 &&
+			 !(ctx->c_flags & TRANSPORT_CONNECTION_F_ERROR) &&
+			 ctx->app_err_code == 0x999,
+		       "STOP_SENDING after TX shutdown preserves response RX and its error code");
+	}
+
+      callbacks->on_receive (&stream, 0, 0, 0);
+      QUICLY_TEST (session->session_state == SESSION_STATE_READY &&
+		     clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 0,
+		   "no EOF notification before receive transfer completes");
+      if (tests[i].body_len && !tests[i].fin_with_data)
+	{
+	  range.end = tests[i].body_len;
+	  callbacks->on_receive (&stream, 0, body, tests[i].body_len);
+	  QUICLY_TEST (session->session_state == SESSION_STATE_READY &&
+			 svm_fifo_max_enqueue_prod (rxf) == 0,
+		       "received body fills RX FIFO without completing the message");
+	}
+      stream.recvstate.received.num_ranges = 0;
+      stream.recvstate.eos = tests[i].body_len;
+      callbacks->on_receive (&stream, 0, tests[i].fin_with_data ? body : 0,
+			     tests[i].fin_with_data ? tests[i].body_len : 0);
+      n_events = tests[i].cancel_rx ? 0 : 1 + !!tests[i].body_len;
+      QUICLY_TEST (session->session_state ==
+		     (tests[i].cancel_rx ? SESSION_STATE_READY : SESSION_STATE_TRANSPORT_CLOSING),
+		   "FIN notifies receive EOF independently of TX shutdown");
+      QUICLY_TEST (clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == n_events,
+		   "FIN queues exactly one disconnect event unless RX was cancelled");
+      if (n_events)
+	{
+	  if (tests[i].body_len)
+	    {
+	      clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	      QUICLY_TEST (event.event_type == SESSION_IO_EVT_RX,
+			   "body data event precedes disconnect");
+	    }
+	  clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	  QUICLY_TEST (event.event_type == SESSION_CTRL_EVT_DISCONNECTED,
+		       "disconnect follows any RX data event");
+	}
+      QUICLY_TEST (ctx->stream == &stream && !(ctx->flags & QUIC_F_APP_CLOSED) &&
+		     svm_fifo_max_dequeue_cons (txf) == (tests[i].pending_tx ? 4 : 0),
+		   "receive EOF preserves the engine stream and pending TX bytes");
+      callbacks->on_receive (&stream, 0, 0, 0);
+      QUICLY_TEST (clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 0,
+		   "repeated FIN does not duplicate disconnect");
+      if ((!tests[i].pending_tx && !tests[i].cancel_rx) || tests[i].stop_sending)
+	{
+	  callbacks->on_destroy (&stream, 0);
+	  data = 0;
+	  stream.data = 0;
+	  ctx = pool_is_free_index (qm->wrk_ctx[thread_index].ctx_pool, ctx_index) ?
+		  0 :
+		  pool_elt_at_index (qm->wrk_ctx[thread_index].ctx_pool, ctx_index);
+	  QUICLY_TEST (ctx != 0,
+		       "stream destruction preserves application ownership until RX is read");
+	  QUICLY_TEST (clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 0,
+		       "later stream destruction does not duplicate disconnect");
+	}
+      if (tests[i].body_len)
+	QUICLY_TEST (svm_fifo_dequeue (rxf, tests[i].body_len, received) == tests[i].body_len &&
+		       !memcmp (body, received, tests[i].body_len),
+		     "all body bytes remain readable after EOF");
+      if (tests[i].stop_sending && tests[i].fin_with_data)
+	{
+	  /* Reading the preserved response must still allow the application to
+	   * confirm close and retire the detached stream through queued cleanup. */
+	  session->session_state = SESSION_STATE_APP_CLOSED;
+	  engine->proto_on_close (ctx_index, thread_index);
+	  QUICLY_TEST (!pool_is_free_index (qm->wrk_ctx[thread_index].ctx_pool, ctx_index) &&
+			 clib_fifo_elts (app_wrk->wrk_evts[thread_index]) == 3,
+		       "half-closed app confirmation retains context for queued cleanup");
+	  clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	  QUICLY_TEST (event.event_type == SESSION_CTRL_EVT_TRANSPORT_CLOSED,
+		       "half-closed app confirmation reports full closure before cleanup");
+	  clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	  QUICLY_TEST (event.event_type == SESSION_CTRL_EVT_CLEANUP &&
+			 event.as_u64[0] >> 32 == SESSION_CLEANUP_TRANSPORT && event.as_u64[1],
+		       "half-closed stream queues its transport destructor");
+	  transport_cleanup_cb ((void *) event.as_u64[1], session_get_transport (session));
+	  ctx = 0;
+	  clib_fifo_sub1 (app_wrk->wrk_evts[thread_index], event);
+	  QUICLY_TEST (pool_is_free_index (qm->wrk_ctx[thread_index].ctx_pool, ctx_index) &&
+			 event.event_type == SESSION_CTRL_EVT_CLEANUP &&
+			 event.as_u64[0] >> 32 == SESSION_CLEANUP_SESSION &&
+			 !clib_fifo_elts (app_wrk->wrk_evts[thread_index]),
+		       "half-closed stream releases transport before application session cleanup");
+	}
+      svm_fifo_dequeue_drop_all (txf);
+      clib_fifo_free (app_wrk->wrk_evts[thread_index]);
+      if (data)
+	{
+	  clib_mem_free (data);
+	  data = 0;
+	}
+    }
+
+done:
+  qqm->worker_stats[thread_index].n_streams = saved_streams;
+  clib_fifo_free (app_wrk->wrk_evts[thread_index]);
+  app_wrk->wrk_evts[thread_index] = saved_events;
+  if (data)
+    clib_mem_free (data);
+  if (ctx)
+    quic_ctx_free (qm, ctx);
+  if (session)
+    session_free (session);
+  if (rxf)
+    fifo_segment_free_fifo (fs, rxf);
+  if (txf)
+    fifo_segment_free_fifo (fs, txf);
+  if (fs)
+    fifo_segment_delete (&fsm, fs);
+  pool_free (fsm.segments);
+  vec_free (args.new_segment_indices);
+  return res;
 }
 
 static clib_error_t *
@@ -378,27 +1205,55 @@ quicly_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   {
     TEST_NONE,
     TEST_STREAM_CLOSE,
+    TEST_STREAM_RESET,
+    TEST_CONNECTION_CLOSE,
     TEST_RX,
     TEST_CANCEL_RX,
+    TEST_RX_FIN,
+    TEST_RX_CREDIT,
+    TEST_CERTIFICATES,
     TEST_ALL,
   } test = TEST_NONE;
 
   if (unformat (input, "stream-close"))
     test = TEST_STREAM_CLOSE;
+  else if (unformat (input, "stream-reset"))
+    test = TEST_STREAM_RESET;
+  else if (unformat (input, "connection-close"))
+    test = TEST_CONNECTION_CLOSE;
+  else if (unformat (input, "rx-fin"))
+    test = TEST_RX_FIN;
+  else if (unformat (input, "rx-credit"))
+    test = TEST_RX_CREDIT;
   else if (unformat (input, "rx"))
     test = TEST_RX;
   else if (unformat (input, "cancel-rx"))
     test = TEST_CANCEL_RX;
+  else if (unformat (input, "certificates"))
+    test = TEST_CERTIFICATES;
   else if (unformat (input, "all"))
     test = TEST_ALL;
   if (test == TEST_NONE || unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-    return clib_error_return (0, "expected exactly one of stream-close, rx, cancel-rx or all");
+    return clib_error_return (0, "expected exactly one of stream-close, stream-reset, "
+				 "connection-close, rx, cancel-rx, rx-fin, "
+				 "rx-credit, certificates or all");
+  if (test == TEST_CERTIFICATES || test == TEST_ALL)
+    {
+      if (quicly_test_certificates (vm))
+	return clib_error_return (0, "quicly certificate unit test failed");
+      if (test == TEST_CERTIFICATES)
+	{
+	  vlib_cli_output (vm, "SUCCESS");
+	  return 0;
+	}
+    }
   QUIC_LOAD_SYMBOL_FROM_PLUGIN_TO ("quic_plugin.so", quic_main, qm);
   QUIC_LOAD_SYMBOL_FROM_PLUGIN_TO ("quic_plugin.so", quic_engine_vfts, engines);
   QUIC_LOAD_SYMBOL_FROM_PLUGIN_TO ("quic_quicly_plugin.so", quic_quicly_main, qqm);
   QUIC_LOAD_SYMBOL_FROM_PLUGIN_TO ("quic_quicly_plugin.so", quic_quicly_stream_callbacks,
 				   callbacks);
-  if ((test == TEST_RX || test == TEST_ALL) &&
+  if ((test == TEST_RX || test == TEST_RX_FIN || test == TEST_RX_CREDIT ||
+       test == TEST_STREAM_RESET || test == TEST_ALL) &&
       (qm->app_index == APP_INVALID_INDEX || !qm->engine_is_initialized[QUIC_ENGINE_QUICLY]))
     return clib_error_return (0, "QUIC RX tests require an enabled quicly engine (session enable)");
   quic_node = vlib_get_node_by_name (vm, (u8 *) "quic-input");
@@ -431,7 +1286,9 @@ quicly_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   session_main.wrk = sessions;
   qqm->qm = qm;
   qqm->worker_stats = stats;
-  if (test == TEST_STREAM_CLOSE || test == TEST_ALL)
+  if (test == TEST_CONNECTION_CLOSE || test == TEST_ALL)
+    res = quicly_test_connection_close (vm, &(*engines)[QUIC_ENGINE_QUICLY]);
+  if (!res && (test == TEST_STREAM_CLOSE || test == TEST_ALL))
     for (u32 thread_index = 0; thread_index < 2 && !res; thread_index++)
       for (u32 i = 0; i < ARRAY_LEN (stream_ids) && !res; i++)
 	for (u32 order = 0; order < 3 && !res; order++)
@@ -439,6 +1296,8 @@ quicly_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 					  thread_index, stream_ids[i], order);
   if (!res && (test == TEST_RX || test == TEST_ALL))
     res = quicly_test_retired_rx (vm, qqm, &(*engines)[QUIC_ENGINE_QUICLY]);
+  if (!res && (test == TEST_STREAM_RESET || test == TEST_ALL))
+    res = quicly_test_stream_reset (vm, qqm, callbacks, &(*engines)[QUIC_ENGINE_QUICLY]);
   if (test == TEST_CANCEL_RX || test == TEST_ALL)
     for (u32 thread_index = 0; thread_index < 2 && !res; thread_index++)
       {
@@ -446,6 +1305,10 @@ quicly_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 	  vm, qqm, callbacks, &(*engines)[QUIC_ENGINE_QUICLY], thread_index);
 	res = cancel_error != 0;
       }
+  if (!res && (test == TEST_RX_FIN || test == TEST_ALL))
+    res = quicly_test_rx_fin (vm, qqm, callbacks, &(*engines)[QUIC_ENGINE_QUICLY]);
+  if (!res && (test == TEST_RX_CREDIT || test == TEST_ALL))
+    res = quicly_test_rx_credit (vm, qqm, callbacks, &(*engines)[QUIC_ENGINE_QUICLY]);
   qm->wrk_ctx = saved_workers;
   qm->quic_input_node = saved_node;
   session_main.wrk = saved_sessions;
@@ -459,6 +1322,7 @@ quicly_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       pool_free (workers[i].ctx_pool);
       pool_free (sessions[i].sessions);
       clib_llist_free (sessions[i].event_elts);
+      clib_bitmap_free (sessions[i].app_wrks_pending_ntf);
     }
   vec_free (workers);
   vec_free (sessions);
@@ -473,7 +1337,9 @@ quicly_test (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 
 VLIB_CLI_COMMAND (quicly_test_command, static) = {
   .path = "test quicly",
-  .short_help = "test quicly [stream-close|rx|cancel-rx|all]",
+  .short_help =
+    "test quicly "
+    "[stream-close|stream-reset|connection-close|rx|cancel-rx|rx-fin|rx-credit|certificates|all]",
   .function = quicly_test,
 };
 

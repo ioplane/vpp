@@ -73,6 +73,13 @@ typedef struct app_worker_
   /* Vector of vpp workers mq congestion flags */
   u8 *wrk_mq_congested;
 
+  /** Segment adds, sent by whichever vpp worker flushes events first, because notifications from
+   * any worker may refer to the segments. Only for apps with mqs. Anything sent to the app that
+   * refers to a segment must go through the flush, to follow the segment's add */
+  u64 *seg_adds;
+  u32 n_seg_adds;
+  clib_spinlock_t seg_adds_lock;
+
   /** Protects detached seg managers */
   clib_spinlock_t detached_seg_managers_lock;
 
@@ -340,7 +347,8 @@ int application_alloc_worker_and_init (application_t * app,
 __clib_export app_worker_t *app_worker_get (u32 wrk_index);
 __clib_export app_worker_t *app_worker_get_if_valid (u32 wrk_index);
 __clib_export application_t *app_worker_get_app (u32 wrk_index);
-int app_worker_own_session (app_worker_t * app_wrk, session_t * s);
+__clib_export int app_worker_own_session (app_worker_t *app_wrk, session_t *s);
+__clib_export void app_worker_worker_update_notify (app_worker_t *app_wrk, session_handle_t sh);
 void app_worker_free (app_worker_t * app_wrk);
 int app_worker_connect_session (app_worker_t *app, session_endpoint_cfg_t *sep,
 				session_handle_t *rsh);
@@ -415,6 +423,7 @@ session_error_t vnet_app_worker_add_del (vnet_app_worker_add_del_args_t *a);
 uword unformat_application_proto (unformat_input_t * input, va_list * args);
 
 void sapi_socket_close_w_handle (u32 api_handle);
+void sapi_socket_close_app_wrk (app_worker_t *app_wrk);
 
 static inline u8
 app_worker_application_is_builtin (app_worker_t *app_wrk)

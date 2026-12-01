@@ -1,6 +1,7 @@
 import os
 import socket
 import time
+from copy import copy
 from socket import inet_pton
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
@@ -17,6 +18,8 @@ from cryptography.hazmat.primitives.asymmetric.x448 import (
 )
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import NoEncryption, PrivateFormat
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers import (
     Cipher,
     algorithms,
@@ -26,9 +29,10 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import unittest
 from config import config
-from scapy.layers.ipsec import ESP
+from scapy.layers.ipsec import ESP, SecurityAssociation
 from scapy.layers.inet import IP, UDP, Ether
 from scapy.layers.inet6 import IPv6
+from scapy.layers.l2 import GRE
 from scapy.packet import raw, Raw
 from scapy.utils import long_converter
 from framework import VppTestCase
@@ -38,7 +42,10 @@ from asfframework import (
 from vpp_ikev2 import Profile, IDType, AuthMethod
 from vpp_ipip_tun_interface import VppIpIpTunInterface
 from vpp_ipsec import VppIpsecSA
+from vpp_gre_interface import VppGreInterface
+from vpp_ip_route import VppIpRoute, VppRoutePath
 from vpp_papi import VppEnum
+from vpp_papi_exceptions import CliFailedCommandError
 
 try:
     text_type = unicode
@@ -49,6 +56,8 @@ KEY_PAD = b"Key Pad for IKEv2"
 SALT_SIZE = 4
 GCM_ICV_SIZE = 16
 GCM_IV_SIZE = 8
+# RFC 7296 section 3.10.1
+USE_TRANSPORT_MODE = 16391
 AEAD_CRYPTOS = {"AES-GCM-16ICV", "CHACHA20-POLY1305"}
 
 
@@ -825,6 +834,49 @@ class IKEv2SA(object):
 class IkePeer(VppTestCase):
     """common class for initiator and responder"""
 
+    # peer requests transport mode with N(USE_TRANSPORT_MODE)
+    use_transport_mode = False
+    # protect a GRE interface instead of the automatically created ipip one
+    gre_tunnel = False
+
+    @staticmethod
+    def has_notify(ike, plain, notify_type):
+        # walk the generic payload headers (RFC 7296 section 3.2): scapy
+        # does not account for the SPI of N(REKEY_SA) and misparses the
+        # payloads that follow it
+        np, off = ike[ikev2.IKEv2_payload_Encrypted].next_payload, 0
+        while np != 0 and off + 8 <= len(plain):
+            length = int.from_bytes(plain[off + 2 : off + 4], "big")
+            ntype = int.from_bytes(plain[off + 6 : off + 8], "big")
+            if np == 41 and ntype == notify_type:
+                return True
+            if length < 4:
+                break
+            np, off = plain[off], off + length
+        return False
+
+    def last_notify(self, notify_type):
+        n = ikev2.IKEv2_payload_Notify(type=notify_type)
+        if self.use_transport_mode:
+            n.next_payload = "Notify"
+            n = n / ikev2.IKEv2_payload_Notify(type=USE_TRANSPORT_MODE)
+        return n
+
+    def transport_mode_on_wire(self):
+        # ESP on ipip is tunnel mode on the wire; UDP encapsulation installs
+        # a tunnel mode SA
+        return self.gre_tunnel and not (self.sa.udp_encap or self.sa.natt)
+
+    def expect_transport_mode_resp(self):
+        return self.use_transport_mode and self.transport_mode_on_wire()
+
+    def config_gre_tunnel(self):
+        gre = VppGreInterface(self, self.pg0.local_ip4, self.pg0.remote_ip4)
+        gre.add_vpp_config()
+        gre.admin_up()
+        self.p.set_tunnel_interface(gre.sw_if_index)
+        self.gre_if = gre
+
     @classmethod
     def setUpClass(cls):
         import scapy.contrib.ikev2 as _ikev2
@@ -844,7 +896,16 @@ class IkePeer(VppTestCase):
         super(IkePeer, cls).tearDownClass()
 
     def tearDown(self):
+        if self.gre_tunnel:
+            # delete the SAs before super().tearDown() removes the registered
+            # GRE interface they protect
+            self.delete_sas()
+            super(IkePeer, self).tearDown()
+            return
         super(IkePeer, self).tearDown()
+        self.delete_sas()
+
+    def delete_sas(self):
         if self.del_sa_from_responder:
             self.initiate_del_sa_from_responder()
         else:
@@ -861,6 +922,8 @@ class IkePeer(VppTestCase):
     def setUp(self):
         super(IkePeer, self).setUp()
         self.config_tc()
+        if self.gre_tunnel:
+            self.config_gre_tunnel()
         self.p.add_vpp_config()
         self.assertIsNotNone(self.p.query_vpp_config())
         if self.sa.is_initiator:
@@ -871,8 +934,10 @@ class IkePeer(VppTestCase):
         node_name = "/err/ikev2-%s/" % version + name
         self.assertEqual(count, self.statistics.get_err_counter(node_name))
 
-    def create_rekey_request(self, kex=False):
-        sa, first_payload = self.generate_auth_payload(is_rekey=True, kex=kex)
+    def create_rekey_request(self, kex=False, rekey_notify=True, rekey_spi=None):
+        sa, first_payload = self.generate_auth_payload(
+            is_rekey=True, kex=kex, rekey_notify=rekey_notify, rekey_spi=rekey_spi
+        )
         header = ikev2.IKEv2(
             init_SPI=self.sa.ispi,
             resp_SPI=self.sa.rspi,
@@ -905,7 +970,7 @@ class IkePeer(VppTestCase):
             init_SPI=self.sa.ispi,
             resp_SPI=self.sa.rspi,
             id=self.sa.new_msg_id(),
-            flags="Initiator",
+            flags="Initiator" if self.sa.is_initiator else 0,
             exch_type="INFORMATIONAL",
             next_payload="Encrypted",
         )
@@ -1010,6 +1075,16 @@ class IkePeer(VppTestCase):
         else:
             self.assertNotIn(e.IPSEC_API_SAD_FLAG_UDP_ENCAP, ipsec_sa.flags)
 
+    def verify_tunnel_flag(self, ipsec_sa):
+        e = VppEnum.vl_api_ipsec_sad_flags_t
+        # tunnel mode: UDP encapsulation, or GRE without transport mode
+        if self.sa.udp_encap or (
+            self.gre_tunnel and (self.sa.natt or not self.use_transport_mode)
+        ):
+            self.assertIn(e.IPSEC_API_SAD_FLAG_IS_TUNNEL, ipsec_sa.flags)
+        else:
+            self.assertNotIn(e.IPSEC_API_SAD_FLAG_IS_TUNNEL, ipsec_sa.flags)
+
     def verify_ipsec_sas(self, is_rekey=False, sa_count=None):
         sas = self.vapi.ipsec_sa_dump()
         if sa_count is None:
@@ -1020,25 +1095,25 @@ class IkePeer(VppTestCase):
             else:
                 sa_count = 2
         self.assertEqual(len(sas), sa_count)
-        if self.sa.is_initiator:
-            if is_rekey:
-                sa0 = sas[0].entry
-                sa1 = sas[2].entry
-            else:
-                sa0 = sas[0].entry
-                sa1 = sas[1].entry
-        else:
-            if is_rekey:
-                sa0 = sas[2].entry
-                sa1 = sas[0].entry
-            else:
-                sa1 = sas[0].entry
-                sa0 = sas[1].entry
-
         c = self.sa.child_sas[0]
+        inbound = VppEnum.vl_api_ipsec_sad_flags_t.IPSEC_API_SAD_FLAG_IS_INBOUND
+        sa0 = next(
+            sa.entry
+            for sa in sas
+            if sa.entry.spi == int.from_bytes(c.ispi, "big")
+            and bool(sa.entry.flags & inbound) != self.sa.is_initiator
+        )
+        sa1 = next(
+            sa.entry
+            for sa in sas
+            if sa.entry.spi == int.from_bytes(c.rspi, "big")
+            and bool(sa.entry.flags & inbound) == self.sa.is_initiator
+        )
 
         self.verify_udp_encap(sa0)
         self.verify_udp_encap(sa1)
+        self.verify_tunnel_flag(sa0)
+        self.verify_tunnel_flag(sa1)
         vpp_crypto_alg = self.vpp_enums[self.sa.vpp_esp_cypto_alg]
         self.assertEqual(sa0.crypto_algorithm, vpp_crypto_alg)
         self.assertEqual(sa1.crypto_algorithm, vpp_crypto_alg)
@@ -1316,8 +1391,8 @@ class TemplateInitiator(IkePeer):
 
     @staticmethod
     def find_notify_payload(packet, notify_type):
-        n = packet[ikev2.IKEv2_payload_Notify]
-        while n is not None:
+        n = packet.getlayer(ikev2.IKEv2_payload_Notify)
+        while isinstance(n, ikev2.IKEv2_payload_Notify):
             if n.type == notify_type:
                 return n
             n = n.payload
@@ -1374,6 +1449,9 @@ class TemplateInitiator(IkePeer):
         self.assertEqual(prop.trans[2].transform_id, self.p.ike_transforms["dh_group"])
 
         self.verify_nat_detection(packet)
+        # SIGNATURE_HASH_ALGORITHMS announces the Digital Signature
+        # authentication method (RFC 7427), which is not implemented
+        self.assertIsNone(self.find_notify_payload(packet, 16431))
         self.sa.set_ike_props(
             crypto="AES-GCM-16ICV",
             crypto_key_len=32,
@@ -1416,6 +1494,10 @@ class TemplateInitiator(IkePeer):
         else:
             idr = ikev2.IKEv2_payload_IDr(bytes(idi.payload))
             self.assertEqual(idr.load, self.sa.r_id)
+        self.assertEqual(
+            self.has_notify(ih, plain, USE_TRANSPORT_MODE),
+            self.transport_mode_on_wire(),
+        )
         prop = idi[ikev2.IKEv2_payload_Proposal]
         c = self.sa.child_sas[0]
         c.ispi = prop.SPI
@@ -1539,7 +1621,7 @@ class TemplateInitiator(IkePeer):
             / ikev2.IKEv2_payload_TSr(
                 next_payload="Notify", number_of_TSs=len(tsr), traffic_selector=tsr
             )
-            / ikev2.IKEv2_payload_Notify(type="INITIAL_CONTACT")
+            / self.last_notify("INITIAL_CONTACT")
         )
 
         header = ikev2.IKEv2(
@@ -1709,7 +1791,14 @@ class TemplateResponder(IkePeer):
         capture = self.pg0.get_capture(1)
         self.verify_sa_init(capture[0])
 
-    def generate_auth_payload(self, last_payload=None, is_rekey=False, kex=False):
+    def generate_auth_payload(
+        self,
+        last_payload=None,
+        is_rekey=False,
+        kex=False,
+        rekey_notify=True,
+        rekey_spi=None,
+    ):
         tr_attr = self.sa.esp_crypto_attr()
         last_payload = last_payload or "Notify"
         trans_nb = 3
@@ -1771,18 +1860,18 @@ class TemplateResponder(IkePeer):
                 head = ikev2.IKEv2_payload_Nonce(
                     load=self.sa.i_nonce, next_payload="SA"
                 )
-            plain = (
-                head
-                / plain
-                / ikev2.IKEv2_payload_Notify(
+            # RFC 7296 section 1.3: a CREATE_CHILD_SA request has no AUTH payload.
+            # Left in, it sits where the chain announces the SA payload.
+            plain = head / plain[ikev2.IKEv2_payload_SA]
+            if rekey_notify:
+                plain /= ikev2.IKEv2_payload_Notify(
                     type="REKEY_SA",
                     proto="ESP",
-                    SPI=c.ispi,
-                    length=8 + len(c.ispi),
+                    SPI=rekey_spi or c.ispi,
+                    length=8 + len(rekey_spi or c.ispi),
                     next_payload="Notify",
                 )
-                / ikev2.IKEv2_payload_Notify(type="ESP_TFC_PADDING_NOT_SUPPORTED")
-            )
+            plain /= self.last_notify("ESP_TFC_PADDING_NOT_SUPPORTED")
         else:
             first_payload = "IDi"
             if self.no_idr_auth:
@@ -1800,7 +1889,7 @@ class TemplateResponder(IkePeer):
 
     def send_sa_auth(self):
         plain, first_payload = self.generate_auth_payload(last_payload="Notify")
-        plain = plain / ikev2.IKEv2_payload_Notify(type="INITIAL_CONTACT")
+        plain = plain / self.last_notify("INITIAL_CONTACT")
         header = ikev2.IKEv2(
             init_SPI=self.sa.ispi,
             resp_SPI=self.sa.rspi,
@@ -1847,6 +1936,10 @@ class TemplateResponder(IkePeer):
         self.assertEqual(ike.id, self.sa.msg_id)
         plain = self.sa.hmac_and_decrypt(ike)
         idr = ikev2.IKEv2_payload_IDr(plain)
+        self.assertEqual(
+            self.has_notify(ike, plain, USE_TRANSPORT_MODE),
+            self.expect_transport_mode_resp(),
+        )
         prop = idr[ikev2.IKEv2_payload_Proposal]
         self.assertEqual(prop.SPIsize, 4)
         self.sa.child_sas[0].rspi = prop.SPI
@@ -2287,6 +2380,52 @@ class TestInitiatorNATT(TemplateInitiator, Ikev2Params):
         )
 
 
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestInitiatorGreAutoNATT(TestInitiatorNATT):
+    """GRE protection with automatically detected initiator NAT."""
+
+    gre_tunnel = True
+    use_transport_mode = True
+
+    def config_tc(self):
+        super().config_tc()
+        self.p.add_local_ts(self.pg0.local_ip4, self.pg0.local_ip4)
+        self.p.add_remote_ts(self.pg0.remote_ip4, self.pg0.remote_ip4)
+        child = self.sa.child_sas[0]
+        child.local_ts = self.p.remote_ts
+        child.remote_ts = self.p.local_ts
+
+    def send_auth_response(self):
+        child = self.sa.child_sas[0]
+        if self.transport_mode_on_wire():
+            original_ts = child.remote_ts
+            child.remote_ts = {
+                "start_addr": "10.10.10.10",
+                "end_addr": "10.10.10.10",
+            }
+            try:
+                super().send_auth_response()
+            finally:
+                child.remote_ts = original_ts
+        else:
+            self.use_transport_mode = False
+            super().send_auth_response()
+
+    def test_initiator(self):
+        self.initiate_sa_init()
+        self.sa.auth_init()
+        self.sa.calc_child_keys()
+        self.send_auth_response()
+        self.assertEqual(
+            len(self.vapi.ipsec_sa_dump()), 2, self.vapi.cli("show ikev2 sa")
+        )
+        self.verify_ipsec_sas()
+        TestInitiatorRekey.rekey_from_initiator(self)
+        self.verify_ipsec_sas(is_rekey=True)
+
+
 class TestInitiatorPsk(TemplateInitiator, Ikev2Params):
     """test ikev2 initiator - pre shared key auth"""
 
@@ -2465,6 +2604,10 @@ class TestInitiatorRekey(TestInitiatorPsk):
         self.assertIn("Initiator", ih.flags)
         plain = self.sa.hmac_and_decrypt(ih)
         sa = ikev2.IKEv2_payload_SA(plain)
+        self.assertEqual(
+            self.has_notify(ih, plain, USE_TRANSPORT_MODE),
+            self.transport_mode_on_wire(),
+        )
         prop = sa[ikev2.IKEv2_payload_Proposal]
         self.sa.i_nonce = sa[ikev2.IKEv2_payload_Nonce].load
         self.sa.r_nonce = self.sa.i_nonce
@@ -2503,6 +2646,397 @@ class TestInitiatorNATPortRekey(TestInitiatorRekey):
     def send_auth_response(self):
         self.sa.sport = 62000
         super().send_auth_response()
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestInitiatorGreTransportMode(TestInitiatorRekey):
+    """test ikev2 initiator - USE_TRANSPORT_MODE on GRE, IKE_AUTH and rekey"""
+
+    use_transport_mode = True
+    gre_tunnel = True
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestInitiatorGreTunnelMode(TestInitiatorPsk):
+    """test ikev2 initiator - USE_TRANSPORT_MODE declined on GRE"""
+
+    gre_tunnel = True
+
+
+class TestInitiatorPeerRekey(TestInitiatorPsk):
+    """An original IKE responder can initiate a Child SA rekey."""
+
+    pfs_group = 0
+    additional_child = False
+    delete_new_child = False
+
+    def test_initiator(self):
+        super().test_initiator()
+        old_spi = self.sa.child_sas[0].rspi
+        old_local_spi = self.sa.child_sas[0].ispi
+        old_child = copy(self.sa.child_sas[0])
+        original_nonces = self.sa.i_nonce, self.sa.r_nonce
+        new_spi = os.urandom(4)
+        self.sa.r_nonce = os.urandom(32)
+        if self.pfs_group:
+            self.sa.ike_dh = DH_GROUP_IDS[self.pfs_group]
+            self.sa.ike_dh_id = DH_TRANSFORM_IDS.get(self.sa.ike_dh, self.sa.ike_dh)
+            self.sa.generate_dh_data()
+        payload, _ = TemplateResponder.generate_auth_payload(
+            self, kex=bool(self.pfs_group)
+        )
+        proposal = payload[ikev2.IKEv2_payload_Proposal].copy()
+        proposal.SPI = new_spi
+        tsi, tsr = self.sa.generate_ts(self.p.ts_is_ip4)
+        plain = ikev2.IKEv2_payload_Nonce(
+            load=self.sa.r_nonce, next_payload="KE" if self.pfs_group else "SA"
+        )
+        if self.pfs_group:
+            plain /= ikev2.IKEv2_payload_KE(
+                group=self.pfs_group, load=self.sa.my_dh_pub_key, next_payload="SA"
+            )
+        notification = ikev2.IKEv2_payload_Notify(
+            type="REKEY_SA", proto="ESP", SPI=old_spi
+        )
+        if self.additional_child:
+            notification = ikev2.IKEv2_payload_Notify(
+                type=USE_TRANSPORT_MODE, next_payload="Notify"
+            ) / ikev2.IKEv2_payload_Notify(type=16394)
+        plain /= (
+            ikev2.IKEv2_payload_SA(prop=proposal, next_payload="TSi")
+            / ikev2.IKEv2_payload_TSi(
+                number_of_TSs=len(tsr), traffic_selector=tsr, next_payload="TSr"
+            )
+            / ikev2.IKEv2_payload_TSr(
+                number_of_TSs=len(tsi), traffic_selector=tsi, next_payload="Notify"
+            )
+            / notification
+        )
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            id=self.sa.new_msg_id(),
+            flags=0,
+            exch_type="CREATE_CHILD_SA",
+        )
+        bad_ts = plain.copy()
+        bad_ts[ikev2.IKEv2_payload_TSi].traffic_selector = [
+            ts.copy() for ts in bad_ts[ikev2.IKEv2_payload_TSi].traffic_selector
+        ]
+        bad_ts[ikev2.IKEv2_payload_TSi].traffic_selector[
+            0
+        ].starting_address_v4 = "10.1.0.0"
+        rejected = [(bad_ts, 38)]  # TS_UNACCEPTABLE
+        unknown_spi = os.urandom(4)
+        if not self.additional_child:
+            unknown_child = plain.copy()
+            unknown_child[ikev2.IKEv2_payload_Notify].SPI = unknown_spi
+            rejected.append((unknown_child, 44))  # CHILD_SA_NOT_FOUND
+        if self.pfs_group:
+            bad_ke = plain.copy()
+            bad_ke[ikev2.IKEv2_payload_KE].load = self.sa.my_dh_pub_key[:-1]
+            invalid_point = plain.copy()
+            invalid_point[ikev2.IKEv2_payload_KE].load = bytes(
+                len(self.sa.my_dh_pub_key)
+            )
+            missing_ke = plain.copy()
+            missing_ke[ikev2.IKEv2_payload_Nonce].payload = missing_ke[
+                ikev2.IKEv2_payload_KE
+            ].payload
+            missing_ke[ikev2.IKEv2_payload_Nonce].next_payload = "SA"
+            rejected.extend(
+                [(bad_ke, 17), (missing_ke, 17), (invalid_point, 17)]
+            )  # INVALID_KE_PAYLOAD
+        for invalid, expected in rejected:
+            packet = self.create_packet(
+                self.pg0, self.encrypt_ike_msg(header, invalid, "Nonce")
+            )
+            reply = self.get_ike_header(
+                self.send_and_expect(self.pg0, packet, self.pg0)[0]
+            )
+            notify = ikev2.IKEv2_payload_Notify(self.sa.hmac_and_decrypt(reply))
+            self.assertEqual(notify.type, expected)
+            if expected == 17:
+                self.assertEqual(int.from_bytes(notify.load, "big"), self.pfs_group)
+            if expected == 44:
+                self.assertEqual(notify.proto, 3)  # ESP
+                self.assertEqual(notify.SPI, unknown_spi)
+            self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
+            header.id = self.sa.new_msg_id()
+        unsupported = proposal.copy()
+        unsupported.SPI = os.urandom(4)
+        unsupported.trans_nb = 1
+        unsupported.trans = ikev2.IKEv2_payload_Transform(
+            transform_type="Encryption", transform_id=65535
+        )
+        unsupported.next_payload = 2
+        proposal.proposal = 2
+        proposal.trans = (
+            ikev2.IKEv2_payload_Transform(
+                transform_type="Encryption", transform_id=65535, next_payload=3
+            )
+            / proposal.trans
+        )
+        proposal.trans_nb += 1
+        plain[ikev2.IKEv2_payload_SA].prop = unsupported / proposal
+        request = self.create_packet(
+            self.pg0, self.encrypt_ike_msg(header, plain, "Nonce")
+        )
+        self.pg0.add_stream(request)
+        self.pg0.enable_capture()
+        self.pg_start()
+        response = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(response.id, header.id)
+        self.assertEqual(response.exch_type, 36)
+        self.assertIn("Initiator", response.flags)
+        self.assertIn("Response", response.flags)
+        replay = self.get_ike_header(
+            self.send_and_expect(self.pg0, request, self.pg0)[0]
+        )
+        self.assertEqual(bytes(replay), bytes(response))
+        payload = ikev2.IKEv2_payload_SA(self.sa.hmac_and_decrypt(response))
+        self.assertEqual(payload[ikev2.IKEv2_payload_Proposal].proposal, 2)
+        child = self.sa.child_sas[0]
+        child.ispi = payload[ikev2.IKEv2_payload_Proposal].SPI
+        child.rspi = new_spi
+        self.assertNotEqual(child.rspi, old_spi)
+        self.sa.i_nonce, self.sa.r_nonce = (
+            self.sa.r_nonce,
+            payload[ikev2.IKEv2_payload_Nonce].load,
+        )
+        if self.pfs_group:
+            ke = payload[ikev2.IKEv2_payload_KE]
+            self.assertEqual(ke.group, self.pfs_group)
+            self.sa.i_dh_data = ke.load
+            self.sa.complete_dh_data()
+        self.sa.calc_child_keys(kex=bool(self.pfs_group))
+        child.sk_ei, child.sk_er = child.sk_er, child.sk_ei
+        child.sk_ai, child.sk_ar = child.sk_ar, child.sk_ai
+        self.sa.i_nonce, self.sa.r_nonce = original_nonces
+        if self.additional_child:
+            self.assertEqual(len(self.vapi.ipsec_sa_dump()), 4)
+            protection = self.vapi.ipsec_tunnel_protect_dump(sw_if_index=0xFFFFFFFF)[
+                0
+            ].tun
+            self.assertEqual(protection.n_sa_in, 2)
+            header.id = self.sa.new_msg_id()
+            header.exch_type = 37
+            delete = ikev2.IKEv2_payload_Delete(
+                proto="ESP",
+                SPIsize=4,
+                SPInum=1,
+                SPIs=child.rspi if self.delete_new_child else old_spi,
+            )
+            packet = self.create_packet(
+                self.pg0, self.encrypt_ike_msg(header, delete, "Delete")
+            )
+            reply = self.get_ike_header(
+                self.send_and_expect(self.pg0, packet, self.pg0)[0]
+            )
+            deleted = ikev2.IKEv2_payload_Delete(self.sa.hmac_and_decrypt(reply))
+            self.assertEqual(
+                deleted.SPIs, child.ispi if self.delete_new_child else old_local_spi
+            )
+            current = self.vapi.ipsec_tunnel_protect_dump(sw_if_index=0xFFFFFFFF)[0].tun
+            if self.delete_new_child:
+                self.assertNotEqual(current.sa_out, protection.sa_out)
+                child = self.sa.child_sas[0] = old_child
+            else:
+                self.assertEqual(current.sa_out, protection.sa_out)
+            self.assertEqual(current.n_sa_in, 1)
+            self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
+        self.verify_ike_sas()
+        self.verify_ipsec_sas(is_rekey=not self.additional_child)
+        self.check_esp(child)
+        self.vapi.ikev2_plugin_set_sleep_interval(timeout=0.1)
+        for _ in range(50):
+            if len(self.vapi.ipsec_sa_dump()) == 2:
+                break
+            time.sleep(0.1)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
+
+    def check_esp(self, child):
+        protection = self.vapi.ipsec_tunnel_protect_dump(sw_if_index=0xFFFFFFFF)[0].tun
+        self.vapi.sw_interface_set_flags(sw_if_index=protection.sw_if_index, flags=1)
+        self.vapi.sw_interface_set_unnumbered(
+            self.pg0.sw_if_index, protection.sw_if_index
+        )
+        VppIpRoute(
+            self,
+            "10.0.0.0",
+            24,
+            [VppRoutePath("0.0.0.0", protection.sw_if_index)],
+        ).add_vpp_config()
+        inbound = SecurityAssociation(
+            ESP,
+            spi=int.from_bytes(child.ispi, "big"),
+            crypt_algo="AES-CBC",
+            crypt_key=child.sk_er,
+            auth_algo="SHA2-256-128",
+            auth_key=child.sk_ar,
+        )
+        inner = (
+            IP(src="10.0.0.1", dst=self.pg1.remote_ip4)
+            / UDP(sport=44444, dport=44445)
+            / Raw(b"peer-rekey")
+        )
+        outer = IP(src=self.pg0.remote_ip4, dst=self.pg0.local_ip4)
+        encrypted = inbound.encrypt(
+            outer / GRE() / inner if self.gre_tunnel else outer / inner
+        )
+        result = self.send_and_expect(
+            self.pg0,
+            Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac) / encrypted,
+            self.pg1,
+        )[0]
+        self.assertEqual(result[IP].src, inner.src)
+        self.assertEqual(result[Raw].load, b"peer-rekey")
+        outbound = SecurityAssociation(
+            ESP,
+            spi=int.from_bytes(child.rspi, "big"),
+            crypt_algo="AES-CBC",
+            crypt_key=child.sk_ei,
+            auth_algo="SHA2-256-128",
+            auth_key=child.sk_ai,
+        )
+        result = self.send_and_expect(
+            self.pg1,
+            Ether(src=self.pg1.remote_mac, dst=self.pg1.local_mac)
+            / IP(src=self.pg1.remote_ip4, dst="10.0.0.1")
+            / UDP(sport=44444, dport=44445)
+            / Raw(b"peer-rekey"),
+            self.pg0,
+        )[0]
+        self.assertEqual(outbound.decrypt(result[IP])[Raw].load, b"peer-rekey")
+
+
+class TestInitiatorPeerPfsRekey(TestInitiatorPeerRekey):
+    """Peer-initiated Child SA rekey with ECP-384 PFS."""
+
+    pfs_group = 20
+
+
+class TestInitiatorPeerChildDelete(TestInitiatorPsk):
+    """A Child SA Delete request from the original responder is answered
+    with the SPI of the paired SA, RFC 7296 section 1.4.1."""
+
+    def test_initiator(self):
+        super().test_initiator()
+        child = self.sa.child_sas[0]
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            id=self.sa.new_msg_id(),
+            flags=0,
+            exch_type="INFORMATIONAL",
+        )
+        # the peer names its inbound SA, the response names the inbound SA of VPP
+        delete = ikev2.IKEv2_payload_Delete(
+            proto="ESP", SPIsize=4, SPInum=1, SPIs=child.rspi
+        )
+        packet = self.create_packet(
+            self.pg0, self.encrypt_ike_msg(header, delete, "Delete")
+        )
+        reply = self.get_ike_header(self.send_and_expect(self.pg0, packet, self.pg0)[0])
+        self.assertIn("Response", reply.flags)
+        self.assertEqual(reply[ikev2.IKEv2_payload_Encrypted].next_payload, 42)
+        paired = ikev2.IKEv2_payload_Delete(self.sa.hmac_and_decrypt(reply))
+        self.assertEqual(paired.proto, 3)  # ESP
+        self.assertEqual(raw(paired)[-4:], child.ispi)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestInitiatorPeerAdditionalChild(TestInitiatorPeerPfsRekey):
+    """An original responder can add a Child SA, then delete the old one."""
+
+    additional_child = True
+    use_transport_mode = True
+    gre_tunnel = True
+
+
+class TestInitiatorPeerAdditionalChildRejected(TestInitiatorPeerAdditionalChild):
+    """Deleting a new Child restores the still-live old protection."""
+
+    delete_new_child = True
+
+
+class TestInitiatorEarlyCreateChild(TestInitiatorPsk):
+    """RFC 7296 1.3: a CREATE_CHILD_SA before IKE_AUTH must not be processed.
+
+    VPP is the original initiator. After IKE_SA_INIT the peer that answered it
+    holds SK_* but, with PSK, cannot complete IKE_AUTH. An injected
+    CREATE_CHILD_SA at this point must install no Child SA and draw no reply,
+    and the legitimate IKE_AUTH must still complete afterwards.
+    """
+
+    def test_initiator(self):
+        self.initiate_sa_init()
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+        self.assertEqual(len(self.vapi.ikev2_sa_dump()), 1)
+        # The initiator holds one proposed (not installed) Child before auth.
+        children = len(self.vapi.ikev2_child_sa_dump(sa_index=0))
+
+        tr_attr = self.sa.esp_crypto_attr()
+        trans = self.sa.encr_transform(self.sa.esp_crypto, tr_attr)
+        trans_nb = 3
+        integ = self.sa.integ_transform(self.sa.esp_integ)
+        if integ is not None:
+            trans /= integ
+            trans_nb += 1
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="Extended Sequence Number", transform_id="No ESN"
+        )
+        trans /= ikev2.IKEv2_payload_Transform(
+            transform_type="Extended Sequence Number", transform_id="ESN"
+        )
+        proposal = ikev2.IKEv2_payload_Proposal(
+            proposal=1,
+            proto="ESP",
+            SPIsize=4,
+            SPI=os.urandom(4),
+            trans_nb=trans_nb,
+            trans=trans,
+        )
+        tsi, tsr = self.sa.generate_ts(self.p.ts_is_ip4)
+        plain = (
+            ikev2.IKEv2_payload_Nonce(load=os.urandom(32), next_payload="SA")
+            / ikev2.IKEv2_payload_SA(prop=proposal, next_payload="TSi")
+            / ikev2.IKEv2_payload_TSi(
+                number_of_TSs=len(tsr), traffic_selector=tsr, next_payload="TSr"
+            )
+            / ikev2.IKEv2_payload_TSr(number_of_TSs=len(tsi), traffic_selector=tsi)
+        )
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            id=self.sa.new_msg_id(),
+            flags=0,
+            exch_type="CREATE_CHILD_SA",
+        )
+        packet = self.create_packet(
+            self.pg0, self.encrypt_ike_msg(header, plain, "Nonce")
+        )
+        self.send_and_assert_no_replies(self.pg0, packet)
+        self.assert_counter(1, "ike_req_ignore", "ip4")
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+        self.assertEqual(len(self.vapi.ikev2_child_sa_dump(sa_index=0)), children)
+        self.assertEqual(len(self.vapi.ikev2_sa_dump()), 1)
+
+        # The real IKE_AUTH exchange still completes.
+        self.sa.msg_id -= 1
+        self.sa.auth_init()
+        self.sa.calc_child_keys()
+        self.send_auth_response()
+        self.verify_ike_sas()
+        self.verify_ike_sas_v2()
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
 
 
 class TestInitiatorDelSAFromResponder(TemplateInitiator, Ikev2Params):
@@ -2556,6 +3090,41 @@ class TestResponderPsk(TemplateResponder, Ikev2Params):
 
     def config_tc(self):
         self.config_params()
+
+
+class TestResponderRekeyInstallFailure(TestResponderPsk):
+    """A rekey whose new Child SA cannot be installed is answered with
+    TEMPORARY_FAILURE (RFC 7296 section 2.25) and keeps the old Child SA."""
+
+    def test_responder(self):
+        super().test_responder()
+        # The outbound SA id (top bits 0x80000000) encodes the thread and the
+        # SA index; the new Child of a rekey takes the next slot, id + 1.
+        local_id = next(
+            sa.entry.sad_id
+            for sa in self.vapi.ipsec_sa_dump()
+            if sa.entry.sad_id & 0xC0000000 == 0x80000000
+        )
+        VppIpsecSA(
+            self,
+            local_id + 1,
+            0x5555,
+            VppEnum.vl_api_ipsec_integ_alg_t.IPSEC_API_INTEG_ALG_SHA1_96,
+            b"C91KUR9GYMm5GfkEvNjX",
+            VppEnum.vl_api_ipsec_crypto_alg_t.IPSEC_API_CRYPTO_ALG_AES_CBC_128,
+            b"JPjyOWBciTmuwbBr",
+            VppEnum.vl_api_ipsec_proto_t.IPSEC_API_PROTO_ESP,
+        ).add_vpp_config()
+        installed = sorted(sa.entry.sad_id for sa in self.vapi.ipsec_sa_dump())
+
+        reply = self.get_ike_header(
+            self.send_and_expect(self.pg0, [self.create_rekey_request()], self.pg0)[0]
+        )
+        notify = ikev2.IKEv2_payload_Notify(self.sa.hmac_and_decrypt(reply))
+        self.assertEqual(notify.type, 43)  # TEMPORARY_FAILURE
+        self.assertEqual(
+            sorted(sa.entry.sad_id for sa in self.vapi.ipsec_sa_dump()), installed
+        )
 
 
 class TestResponderTunItfDeleted(TestResponderPsk):
@@ -2628,6 +3197,32 @@ class TestResponderPskIntegAesCmac(TestResponderPsk):
         self.config_params({"ike-integ": "AES-CMAC-96"})
 
 
+class TestResponderEmptyNatDetection(TemplateResponder, Ikev2Params):
+    """An IKE_SA_INIT request with a NAT detection notify without data is dropped."""
+
+    def config_tc(self):
+        self.config_params()
+
+    def tearDown(self):
+        super(IkePeer, self).tearDown()
+        self.p.remove_vpp_config()
+
+    def test_responder(self):
+        for notify in ("NAT_DETECTION_SOURCE_IP", "NAT_DETECTION_DESTINATION_IP"):
+            msg = (
+                ikev2.IKEv2(
+                    init_SPI=self.sa.ispi, flags="Initiator", exch_type="IKE_SA_INIT"
+                )
+                / self.generate_sa_init_payload(next_payload="Notify")
+                / ikev2.IKEv2_payload_Notify(type=notify)
+            )
+            packet = self.create_packet(
+                self.pg0, msg, self.sa.sport, self.sa.dport, self.sa.natt, self.ip6
+            )
+            self.send_and_assert_no_replies(self.pg0, packet)
+            self.assertEqual(len(self.vapi.ikev2_sa_dump()), 0)
+
+
 class TestResponderDpd(TestResponderPsk):
     """
     Dead peer detection test
@@ -2682,6 +3277,10 @@ class TestResponderRekey(TestResponderPsk):
         ih = self.get_ike_header(capture[0])
         plain = self.sa.hmac_and_decrypt(ih)
         sa = ikev2.IKEv2_payload_SA(plain)
+        self.assertEqual(
+            self.has_notify(ih, plain, USE_TRANSPORT_MODE),
+            self.expect_transport_mode_resp(),
+        )
         prop = sa[ikev2.IKEv2_payload_Proposal]
         self.sa.r_nonce = sa[ikev2.IKEv2_payload_Nonce].load
         # update new responder SPI
@@ -2697,11 +3296,566 @@ class TestResponderRekey(TestResponderPsk):
         self.verify_ike_sas()
         self.verify_ike_sas_v2()
         self.verify_ipsec_sas(is_rekey=True)
-        self.assert_counter(1, "rekey_req", "ip4")
+        self.assert_counter(1, "rekey_req", self.IKE_NODE_SUFFIX)
         r = self.vapi.ikev2_sa_dump()
         self.assertEqual(r[0].sa.stats.n_rekey_req, 1)
         r = self.vapi.ikev2_sa_v2_dump()
         self.assertEqual(r[0].sa.stats.n_rekey_req, 1)
+
+
+class TestResponderReplayWindow(TestResponderRekey):
+    """IKEv2 profile replay window applies to inbound SAs after rekey."""
+
+    def setUp(self):
+        super().setUp()
+        self.vapi.cli("ikev2 profile set pr1 anti-replay-window 4096")
+        with self.assertRaisesRegex(CliFailedCommandError, "64 to 4096"):
+            self.vapi.cli("ikev2 profile set pr1 anti-replay-window 8192")
+        self.vapi.cli("ikev2 profile set pr1 anti-replay-window 1024")
+
+    def test_responder(self):
+        super().test_responder()
+        sizes = [
+            sa.entry.anti_replay_window_size for sa in self.vapi.ipsec_sa_v5_dump()
+        ]
+        self.assertCountEqual(sizes, [64, 1024, 1024])
+
+
+class TestResponderTransportMode(TestResponderRekey):
+    """test ikev2 responder - USE_TRANSPORT_MODE declined on ipip"""
+
+    use_transport_mode = True
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestResponderGreTransportMode(TestResponderRekey):
+    """test ikev2 responder - USE_TRANSPORT_MODE on GRE, IKE_AUTH and rekey"""
+
+    use_transport_mode = True
+    gre_tunnel = True
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestResponderGreAutoNATT(TestResponderRekey):
+    """Decline GRE transport mode when the initiator is behind NAT."""
+
+    IKE_NODE_SUFFIX = "ip4-natt"
+    gre_tunnel = True
+    use_transport_mode = True
+
+    def setUp(self):
+        super().setUp()
+        self.gre_if.config_ip4()
+
+    def tearDown(self):
+        self.gre_if.unconfig_ip4()
+        super().tearDown()
+
+    def config_tc(self):
+        self.config_params({"i_natt": True})
+        self.p.add_local_ts(self.pg0.local_ip4, self.pg0.local_ip4)
+        self.p.add_remote_ts(self.pg0.remote_ip4, self.pg0.remote_ip4)
+        child = self.sa.child_sas[0]
+        child.local_ts = self.p.remote_ts
+        child.remote_ts = self.p.local_ts
+
+    def verify_esp(self):
+        child = self.sa.child_sas[0]
+        peer_to_vpp = SecurityAssociation(
+            ESP,
+            spi=int.from_bytes(child.rspi, "big"),
+            crypt_algo=self.sa.esp_crypto,
+            crypt_key=child.sk_ei,
+            auth_algo=self.sa.esp_integ,
+            auth_key=child.sk_ai,
+            tunnel_header=IP(src=self.pg0.remote_ip4, dst=self.pg0.local_ip4),
+            nat_t_header=UDP(sport=4500, dport=4500),
+        )
+        vpp_to_peer = SecurityAssociation(
+            ESP,
+            spi=int.from_bytes(child.ispi, "big"),
+            crypt_algo=self.sa.esp_crypto,
+            crypt_key=child.sk_er,
+            auth_algo=self.sa.esp_integ,
+            auth_key=child.sk_ar,
+            tunnel_header=IP(src=self.pg0.local_ip4, dst=self.pg0.remote_ip4),
+            nat_t_header=UDP(sport=4500, dport=4500),
+        )
+        inbound = Ether(
+            src=self.pg0.remote_mac, dst=self.pg0.local_mac
+        ) / peer_to_vpp.encrypt(
+            IP(src=self.pg0.remote_ip4, dst=self.pg0.local_ip4)
+            / GRE()
+            / IP(src=self.pg1.local_ip4, dst=self.pg1.remote_ip4)
+            / UDP(sport=1144, dport=2233)
+            / Raw(b"GRE NAT")
+        )
+        received = self.send_and_expect(self.pg0, [inbound], self.pg1)[0]
+        self.assertEqual(received[IP].dst, self.pg1.remote_ip4)
+
+        outbound = (
+            Ether(src=self.pg1.remote_mac, dst=self.pg1.local_mac)
+            / IP(src=self.pg1.remote_ip4, dst="1.1.1.2")
+            / UDP(sport=2233, dport=1144)
+            / Raw(b"GRE NAT")
+        )
+        received = self.send_and_expect(self.pg1, [outbound], self.pg0)[0]
+        self.assertEqual(received[UDP].sport, 4500)
+        self.assertEqual(received[UDP].dport, 4500)
+        decrypted = vpp_to_peer.decrypt(received[IP])
+        self.assertEqual(decrypted[GRE][IP].dst, "1.1.1.2")
+
+    def test_responder(self):
+        TestResponderPsk.test_responder(self)
+        VppIpRoute(
+            self,
+            "1.1.1.2",
+            32,
+            [VppRoutePath(self.pg0.remote_ip4, self.gre_if.sw_if_index)],
+        ).add_vpp_config()
+        self.verify_esp()
+        self.process_rekey_response(self.send_rekey_from_initiator())
+        self.verify_ipsec_sas(is_rekey=True)
+        self.verify_esp()
+
+
+class TestResponderRekeySiblingChild(TestResponderPsk):
+    """A rekey replaces its Child only; the SA IDs of a live sibling stay unique."""
+
+    def test_responder(self):
+        super().test_responder()
+        child = self.sa.child_sas[0]
+        first_ispi = child.ispi
+        sa_index = self.vapi.ikev2_sa_dump()[0].sa.sa_index
+
+        # a second Child next to the first one
+        child.ispi = (0x10000001).to_bytes(4, "big")
+        request = self.create_rekey_request(rekey_notify=False)
+        reply = self.send_and_expect(self.pg0, [request], self.pg0)[0]
+        ih = self.get_ike_header(reply)
+        self.assertEqual(ih[ikev2.IKEv2_payload_Encrypted].next_payload, 33)  # SA
+        self.assertEqual(len(self.vapi.ikev2_child_sa_dump(sa_index=sa_index)), 2)
+        before = {sa.entry.sad_id for sa in self.vapi.ipsec_sa_dump()}
+        self.assertEqual(len(before), 4)
+
+        # rekey the first Child while the second one stays installed
+        child.ispi = first_ispi
+        request = self.create_rekey_request()
+        reply = self.send_and_expect(self.pg0, [request], self.pg0)[0]
+        ih = self.get_ike_header(reply)
+        self.assertEqual(ih[ikev2.IKEv2_payload_Encrypted].next_payload, 33)  # SA
+        self.assertEqual(len(self.vapi.ikev2_child_sa_dump(sa_index=sa_index)), 2)
+        after = {sa.entry.sad_id for sa in self.vapi.ipsec_sa_dump()}
+        # the sibling keeps its two SAs and the rekeyed Child gets new IDs
+        self.assertGreaterEqual(len(after), 4)
+        self.assertTrue(after - before, after)
+        self.assertGreaterEqual(len(before & after), 2)
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestResponderGreNewChildDeleteOld(TestResponderPsk):
+    """Deleting an old Child SA must preserve GRE protected by a newer one."""
+
+    use_transport_mode = True
+    gre_tunnel = True
+
+    def setUp(self):
+        super().setUp()
+        self.gre_if.config_ip4()
+
+    def tearDown(self):
+        self.gre_if.unconfig_ip4()
+        super().tearDown()
+
+    def test_responder(self):
+        super().test_responder()
+        VppIpRoute(
+            self,
+            "1.1.1.2",
+            32,
+            [VppRoutePath(self.pg0.remote_ip4, self.gre_if.sw_if_index)],
+        ).add_vpp_config()
+        old_protect = self.vapi.ipsec_tunnel_protect_dump(sw_if_index=self.p.tun_itf)[
+            0
+        ].tun
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
+        for _ in range(2):
+            old_child = self.sa.child_sas[0]
+            self.sa.child_sas[0] = IKEv2ChildSA(
+                old_child.local_ts, old_child.remote_ts, True
+            )
+            self.sa.i_nonce = os.urandom(32)
+            self.pg0.add_stream(self.create_rekey_request(rekey_notify=False))
+            self.pg0.enable_capture()
+            self.pg_start()
+            reply = self.pg0.get_capture(1)[0]
+            self.assertEqual(self.get_ike_header(reply).exch_type, 36)
+            sa_payload = ikev2.IKEv2_payload_SA(
+                self.sa.hmac_and_decrypt(self.get_ike_header(reply))
+            )
+            self.sa.r_nonce = sa_payload[ikev2.IKEv2_payload_Nonce].load
+            self.sa.child_sas[0].rspi = sa_payload[ikev2.IKEv2_payload_Proposal].SPI
+            self.sa.calc_child_keys()
+            self.assertEqual(len(self.vapi.ikev2_sa_dump()), 1)
+            new_protect = self.vapi.ipsec_tunnel_protect_dump(
+                sw_if_index=self.p.tun_itf
+            )[0].tun
+            self.assertNotEqual(new_protect.sa_out, old_protect.sa_out)
+            self.assertEqual(len(self.vapi.ipsec_sa_dump()), 4)
+
+            header = ikev2.IKEv2(
+                init_SPI=self.sa.ispi,
+                resp_SPI=self.sa.rspi,
+                id=self.sa.new_msg_id(),
+                flags="Initiator",
+                exch_type="INFORMATIONAL",
+            )
+            delete = ikev2.IKEv2_payload_Delete(
+                proto="ESP", SPIsize=4, SPInum=1, SPIs=old_child.ispi
+            )
+            packet = self.create_packet(
+                self.pg0,
+                self.encrypt_ike_msg(header, delete, "Delete"),
+                self.sa.sport,
+                self.sa.dport,
+                self.sa.natt,
+                self.ip6,
+            )
+            self.pg0.add_stream(packet)
+            self.pg0.enable_capture()
+            self.pg_start()
+            self.pg0.get_capture(1)
+            self.assertEqual(
+                self.vapi.ipsec_tunnel_protect_dump(sw_if_index=self.p.tun_itf)[
+                    0
+                ].tun.sa_out,
+                new_protect.sa_out,
+            )
+            self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
+            self.assertEqual(
+                self.vapi.sw_interface_dump(sw_if_index=self.p.tun_itf)[0].flags & 1,
+                1,
+            )
+            outbound = (
+                Ether(src=self.pg1.remote_mac, dst=self.pg1.local_mac)
+                / IP(src=self.pg1.remote_ip4, dst="1.1.1.2")
+                / UDP(sport=2233, dport=1144)
+                / Raw(b"GRE replacement")
+            )
+            received = self.send_and_expect(self.pg1, [outbound], self.pg0)[0]
+            self.assertEqual(
+                received[ESP].spi, int.from_bytes(self.sa.child_sas[0].ispi, "big")
+            )
+            child = self.sa.child_sas[0]
+            peer_to_vpp = SecurityAssociation(
+                ESP,
+                spi=int.from_bytes(child.rspi, "big"),
+                crypt_algo=self.sa.esp_crypto,
+                crypt_key=child.sk_ei,
+                auth_algo=self.sa.esp_integ,
+                auth_key=child.sk_ai,
+            )
+            inbound = Ether(src=self.pg0.remote_mac, dst=self.pg0.local_mac) / (
+                peer_to_vpp.encrypt(
+                    IP(src=self.pg0.remote_ip4, dst=self.pg0.local_ip4)
+                    / GRE()
+                    / IP(src=self.pg1.local_ip4, dst=self.pg1.remote_ip4)
+                    / UDP(sport=1144, dport=2233)
+                    / Raw(b"GRE replacement")
+                )
+            )
+            received = self.send_and_expect(self.pg0, [inbound], self.pg1)[0]
+            self.assertEqual(received[IP].dst, self.pg1.remote_ip4)
+            old_protect = new_protect
+
+        # The next lifetime rekey must also replace the protected outbound SA.
+        current_child = self.sa.child_sas[0]
+        self.sa.child_sas[0] = IKEv2ChildSA(
+            current_child.local_ts, current_child.remote_ts, True
+        )
+        self.sa.i_nonce = os.urandom(32)
+        self.pg0.add_stream(self.create_rekey_request(rekey_spi=current_child.ispi))
+        self.pg0.enable_capture()
+        self.pg_start()
+        reply = self.pg0.get_capture(1)[0]
+        self.assertEqual(self.get_ike_header(reply).exch_type, 36)
+        renewed_protect = self.vapi.ipsec_tunnel_protect_dump(
+            sw_if_index=self.p.tun_itf
+        )[0].tun
+        self.assertNotEqual(renewed_protect.sa_out, new_protect.sa_out)
+        self.vapi.ikev2_plugin_set_sleep_interval(timeout=0.1)
+        for _ in range(50):
+            if len(self.vapi.ipsec_sa_dump()) == 2:
+                break
+            time.sleep(0.1)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
+        self.assertEqual(
+            self.vapi.ipsec_tunnel_protect_dump(sw_if_index=self.p.tun_itf)[
+                0
+            ].tun.sa_out,
+            renewed_protect.sa_out,
+        )
+
+
+class TestResponderParallelChildInbound(TestResponderPsk):
+    """RFC 7296 2.8: a second parallel Child SA keeps the first one's inbound SA.
+
+    VPP is the responder. The peer adds a parallel Child with the same Traffic
+    Selectors. Both children's inbound SAs must stay installed in the tunnel
+    protection; deleting one must leave the other able to receive.
+    """
+
+    def add_parallel_child(self):
+        first = self.sa.child_sas[0]
+        new = IKEv2ChildSA(first.local_ts, first.remote_ts, True)
+        self.sa.child_sas[0] = new
+        self.sa.i_nonce = os.urandom(32)
+        self.pg0.add_stream(self.create_rekey_request(rekey_notify=False))
+        self.pg0.enable_capture()
+        self.pg_start()
+        reply = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(reply.exch_type, 36)
+        sa_payload = ikev2.IKEv2_payload_SA(self.sa.hmac_and_decrypt(reply))
+        new.rspi = sa_payload[ikev2.IKEv2_payload_Proposal].SPI
+        return new
+
+    def delete_child(self, child):
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            id=self.sa.new_msg_id(),
+            flags="Initiator",
+            exch_type="INFORMATIONAL",
+        )
+        delete = ikev2.IKEv2_payload_Delete(
+            proto="ESP", SPIsize=4, SPInum=1, SPIs=child.ispi
+        )
+        packet = self.create_packet(
+            self.pg0,
+            self.encrypt_ike_msg(header, delete, "Delete"),
+            self.sa.sport,
+            self.sa.dport,
+            self.sa.natt,
+            self.ip6,
+        )
+        self.pg0.add_stream(packet)
+        self.pg0.enable_capture()
+        self.pg_start()
+        return self.get_ike_header(self.pg0.get_capture(1)[0])
+
+    def n_sa_in(self):
+        return self.vapi.ipsec_tunnel_protect_dump(sw_if_index=0xFFFFFFFF)[
+            0
+        ].tun.n_sa_in
+
+    def inbound_spis(self):
+        """SPIs of the installed inbound SAs. VPP's inbound SA carries the SPI
+        VPP chose, which the peer (the test, acting as initiator) tracks as the
+        Child's rspi."""
+        inbound = VppEnum.vl_api_ipsec_sad_flags_t.IPSEC_API_SAD_FLAG_IS_INBOUND
+        return {
+            sa.entry.spi for sa in self.vapi.ipsec_sa_dump() if sa.entry.flags & inbound
+        }
+
+    def test_responder(self):
+        super().test_responder()
+        first = self.sa.child_sas[0]
+        self.assertEqual(self.n_sa_in(), 1)
+
+        second = self.add_parallel_child()
+        sa_index = self.vapi.ikev2_sa_dump()[0].sa.sa_index
+        self.assertEqual(len(self.vapi.ikev2_child_sa_dump(sa_index=sa_index)), 2)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 4)
+        # RFC 7296 2.8: both Children's inbound SAs must stay protected, not just
+        # the count: the first Child's own inbound SA must be present.
+        self.assertEqual(self.n_sa_in(), 2)
+        self.assertEqual(
+            self.inbound_spis(),
+            {int.from_bytes(first.rspi, "big"), int.from_bytes(second.rspi, "big")},
+        )
+
+        # Deleting the first Child must leave the second able to receive.
+        self.delete_child(first)
+        self.assertEqual(self.n_sa_in(), 1)
+        self.assertEqual(self.inbound_spis(), {int.from_bytes(second.rspi, "big")})
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
+        self.sa.child_sas[0] = second
+
+
+class TestResponderRekeyParallelChild(TestResponderParallelChildInbound):
+    """RFC 7296 1.3.3: a rekey replaces the Child named by REKEY_SA, not childs[0]."""
+
+    def child_ispis(self):
+        sa_index = self.vapi.ikev2_sa_dump()[0].sa.sa_index
+        return {
+            c.child_sa.i_spi.to_bytes(4, "big")
+            for c in self.vapi.ikev2_child_sa_dump(sa_index=sa_index)
+        }
+
+    def rekey_child(self, old_child):
+        replacement = IKEv2ChildSA(old_child.local_ts, old_child.remote_ts, True)
+        self.sa.child_sas[0] = replacement
+        self.sa.i_nonce = os.urandom(32)
+        self.pg0.add_stream(
+            self.create_rekey_request(rekey_notify=True, rekey_spi=old_child.ispi)
+        )
+        self.pg0.enable_capture()
+        self.pg_start()
+        reply = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(reply.exch_type, 36)
+        sa_payload = ikev2.IKEv2_payload_SA(self.sa.hmac_and_decrypt(reply))
+        replacement.rspi = sa_payload[ikev2.IKEv2_payload_Proposal].SPI
+        return replacement
+
+    def test_responder(self):
+        super(TestResponderParallelChildInbound, self).test_responder()
+        a_ispi = self.sa.child_sas[0].ispi
+        second = self.add_parallel_child()
+        b_ispi = second.ispi
+        self.assertEqual(self.child_ispis(), {a_ispi, b_ispi})
+
+        replacement = self.rekey_child(second)
+
+        # The rekey must replace the second Child and leave the first in place.
+        ispis = self.child_ispis()
+        self.assertIn(a_ispi, ispis)
+        self.assertIn(replacement.ispi, ispis)
+        self.assertNotIn(b_ispi, ispis)
+        # The first Child, the new one, and the old one kept for the grace.
+        self.assertEqual(self.n_sa_in(), 3)
+        self.sa.child_sas[0] = replacement
+
+
+class TestResponderRekeyOldSaGrace(TestResponderRekeyParallelChild):
+    """RFC 7296 2.8: the old inbound SA is removed after the grace with >1 Child."""
+
+    def test_responder(self):
+        super(TestResponderParallelChildInbound, self).test_responder()
+        first = self.sa.child_sas[0]
+        a_ispi = first.ispi
+        second = self.add_parallel_child()
+        replacement = self.rekey_child(second)
+        # Grace window: first (2) + new (2) + old inbound (1) = 5 SAs, 3 inbound.
+        self.assertEqual(self.n_sa_in(), 3)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 5)
+
+        # After the grace the old inbound SA must be removed and unlocked, not
+        # leaked just because a second Child is present.
+        self.vapi.ikev2_plugin_set_sleep_interval(timeout=0.1)
+        deadline = time.time() + 15
+        while time.time() < deadline and self.n_sa_in() != 2:
+            time.sleep(0.2)
+        self.assertEqual(self.n_sa_in(), 2)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 4)
+        self.assertEqual(self.child_ispis(), {a_ispi, replacement.ispi})
+        # The removed SA must be the old one; the first Child and the new one stay.
+        self.assertEqual(
+            self.inbound_spis(),
+            {
+                int.from_bytes(first.rspi, "big"),
+                int.from_bytes(replacement.rspi, "big"),
+            },
+        )
+        self.sa.child_sas[0] = replacement
+
+
+class TestResponderChildSaLimit(TestResponderParallelChildInbound):
+    """RFC 7296 1.3: refuse a Child SA past the tunnel protection capacity.
+
+    Protection holds ITP_MAX_N_SA_IN (4) inbound SAs and a rekey needs one for
+    its grace period, so the responder keeps at most three Child SAs. A fourth
+    gets NO_ADDITIONAL_SAS, no live Child loses its inbound SA, the
+    retransmission gets the same answer, and a Delete frees room again.
+    """
+
+    limit = 3
+
+    def child_request(self, spi, **kwargs):
+        self.sa.child_sas[0].ispi = spi.to_bytes(4, "big")
+        self.sa.i_nonce = os.urandom(32)
+        return self.create_rekey_request(**kwargs)
+
+    def send_child_request(self, request):
+        return self.get_ike_header(
+            self.send_and_expect(self.pg0, [request], self.pg0)[0]
+        )
+
+    def fill_to_limit(self):
+        for slot in range(1, self.limit):
+            reply = self.send_child_request(
+                self.child_request(0x10000000 + slot, rekey_notify=False)
+            )
+            self.assertEqual(reply[ikev2.IKEv2_payload_Encrypted].next_payload, 33)
+        sa_index = self.vapi.ikev2_sa_dump()[0].sa.sa_index
+        self.assertEqual(
+            len(self.vapi.ikev2_child_sa_dump(sa_index=sa_index)), self.limit
+        )
+        self.assertEqual(self.n_sa_in(), self.limit)
+        return sa_index
+
+    def test_responder(self):
+        super(TestResponderParallelChildInbound, self).test_responder()
+        sa_index = self.fill_to_limit()
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2 * self.limit)
+        inbound = self.inbound_spis()
+
+        request = self.child_request(0x10000800, rekey_notify=False)
+        for _ in range(2):
+            reply = self.send_child_request(request)
+            self.assertIn("Response", reply.flags)
+            self.assertEqual(reply.id, self.get_ike_header(request).id)
+            self.assertEqual(reply[ikev2.IKEv2_payload_Encrypted].next_payload, 41)
+            notify = ikev2.IKEv2_payload_Notify(self.sa.hmac_and_decrypt(reply))
+            self.assertEqual(notify.type, 35)  # NO_ADDITIONAL_SAS
+            self.assertEqual(
+                len(self.vapi.ikev2_child_sa_dump(sa_index=sa_index)), self.limit
+            )
+            self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2 * self.limit)
+            self.assertEqual(self.inbound_spis(), inbound)
+
+        # A Delete frees room for one more Child SA.
+        self.sa.child_sas[0].ispi = (0x10000001).to_bytes(4, "big")
+        self.delete_child(self.sa.child_sas[0])
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2 * (self.limit - 1))
+        reply = self.send_child_request(
+            self.child_request(0x10000801, rekey_notify=False)
+        )
+        self.assertEqual(reply[ikev2.IKEv2_payload_Encrypted].next_payload, 33)
+        self.assertEqual(
+            len(self.vapi.ikev2_child_sa_dump(sa_index=sa_index)), self.limit
+        )
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2 * self.limit)
+
+
+class TestResponderChildSaLimitRekey(TestResponderChildSaLimit):
+    """At the Child SA limit a rekey still fits: one inbound slot is kept free."""
+
+    def test_responder(self):
+        super(TestResponderParallelChildInbound, self).test_responder()
+        self.fill_to_limit()
+        reply = self.send_child_request(
+            self.child_request(
+                0x10000900, rekey_notify=True, rekey_spi=(0x10000002).to_bytes(4, "big")
+            )
+        )
+        self.assertEqual(reply[ikev2.IKEv2_payload_Encrypted].next_payload, 33)
+        # Three live Child SAs plus the old inbound SA kept for the grace.
+        self.assertEqual(self.n_sa_in(), self.limit + 1)
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestResponderGreTunnelMode(TestResponderRekey):
+    """test ikev2 responder - tunnel mode on GRE, IKE_AUTH and rekey"""
+
+    gre_tunnel = True
 
 
 class TestResponderRekeyRepeat(TestResponderRekey):
@@ -2866,6 +4020,16 @@ class TestResponderRsaSign(TemplateResponder, Ikev2Params):
                 "server-cert": "server-cert.pem",
             }
         )
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestResponderUdpEncapTransportMode(TestResponderRsaSign):
+    """test ikev2 responder - USE_TRANSPORT_MODE declined with UDP encap"""
+
+    use_transport_mode = True
+    gre_tunnel = True
 
 
 class Test_IKE_AES_CBC_128_SHA256_128_MODP2048_ESP_AES_CBC_192_SHA_384_192(
@@ -3086,6 +4250,80 @@ class Test_IKE_AES_GCM_16_256_CURVE448(TemplateResponder, Ikev2Params):
         )
 
 
+class TestInitiatorRekeyInstallFailure(TestInitiatorPsk):
+    """RFC 7296 2.21: a failed rekey-response install sends a Delete for the SA.
+
+    VPP initiates a Child SA rekey. The peer accepts, but installing the new
+    Child SA fails (here forced with a colliding SA id). The peer has installed
+    its side, so VPP must clean up by sending a Delete for the new Child SA
+    rather than silently dropping it.
+    """
+
+    vpp_worker_count = 2
+
+    def test_initiator(self):
+        super(TestInitiatorRekeyInstallFailure, self).test_initiator()
+
+        # The Child's outbound SA id (top bits 0x80000000) encodes its thread
+        # and SA index; the rekey's new Child takes the next slot, id + 1.
+        local_id = next(
+            sa.entry.sad_id
+            for sa in self.vapi.ipsec_sa_dump()
+            if sa.entry.sad_id & 0xC0000000 == 0x80000000
+        )
+        VppIpsecSA(
+            self,
+            local_id + 1,
+            0x5555,
+            VppEnum.vl_api_ipsec_integ_alg_t.IPSEC_API_INTEG_ALG_SHA1_96,
+            b"C91KUR9GYMm5GfkEvNjX",
+            VppEnum.vl_api_ipsec_crypto_alg_t.IPSEC_API_CRYPTO_ALG_AES_CBC_128,
+            b"JPjyOWBciTmuwbBr",
+            VppEnum.vl_api_ipsec_proto_t.IPSEC_API_PROTO_ESP,
+        ).add_vpp_config()
+
+        ispi = int.from_bytes(self.sa.child_sas[0].ispi, "little")
+        self.pg0.enable_capture()
+        self.pg_start()
+        self.vapi.ikev2_initiate_rekey_child_sa(ispi=ispi)
+        req = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(req.exch_type, 36)
+        sa_pay = ikev2.IKEv2_payload_SA(self.sa.hmac_and_decrypt(req))
+        new_spi = sa_pay[ikev2.IKEv2_payload_Proposal].SPI
+
+        self.sa.i_nonce = sa_pay[ikev2.IKEv2_payload_Nonce].load
+        self.sa.r_nonce = self.sa.i_nonce
+        self.sa.child_sas[0].ispi = new_spi
+        self.sa.child_sas[0].rspi = new_spi
+        self.sa.calc_child_keys()
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            flags="Response",
+            exch_type=36,
+            id=req.id,
+            next_payload="Encrypted",
+        )
+        resp = self.encrypt_ike_msg(header, sa_pay, "SA")
+        packet = self.create_packet(
+            self.pg0, resp, self.sa.sport, self.sa.dport, self.sa.natt, self.ip6
+        )
+
+        # The install fails; RFC 7296 2.21 requires a Delete for the new Child SA.
+        self.pg0.add_stream(packet)
+        self.pg0.enable_capture()
+        self.pg_start()
+        reply = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(reply.exch_type, 37)  # INFORMATIONAL
+        self.assertIn("Initiator", reply.flags)
+        self.assertNotIn("Response", reply.flags)
+        delete = ikev2.IKEv2_payload_Delete(self.sa.hmac_and_decrypt(reply))
+        self.assertEqual(delete.proto, 3)  # ESP
+        self.assertEqual(delete.SPIs, new_spi)
+        # The original Child SA is untouched: two SAs plus the colliding one.
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 3)
+
+
 class TestInitiatorKeepaliveMsg(TestInitiatorPsk):
     """
     Test for keep alive messages
@@ -3136,6 +4374,398 @@ class TestInitiatorInvalidModp(TestInitiatorPsk):
         response = self.create_init_response(dh_pub_key=key)
         self.send_and_assert_no_replies(self.pg0, response)
         self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+
+
+class TestResponderChildAfterTsUnacceptable(TestResponderPsk):
+    """A CREATE_CHILD_SA after a refused first Child SA is answered.
+
+    IKE_AUTH succeeds but the traffic selectors are unacceptable, so the IKE SA
+    is established without a Child SA (RFC 7296 section 2.21.2). A later
+    request on that IKE SA must get a response (section 2.21.3).
+    """
+
+    def test_responder(self):
+        self.send_sa_init_req()
+        plain, first_payload = self.generate_auth_payload(last_payload="Notify")
+        plain = plain / self.last_notify("INITIAL_CONTACT")
+        tsi = plain[ikev2.IKEv2_payload_TSi]
+        tsi.traffic_selector = [ts.copy() for ts in tsi.traffic_selector]
+        tsi.traffic_selector[0].starting_address_v4 = "10.1.0.0"
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            id=self.sa.new_msg_id(),
+            flags="Initiator",
+            exch_type="IKE_AUTH",
+        )
+        packet = self.create_packet(
+            self.pg0, self.encrypt_ike_msg(header, plain, first_payload)
+        )
+        reply = self.get_ike_header(self.send_and_expect(self.pg0, packet, self.pg0)[0])
+        notify = ikev2.IKEv2_payload_Notify(self.sa.hmac_and_decrypt(reply))
+        self.assertEqual(notify.type, 38)  # TS_UNACCEPTABLE
+        self.assertIn(ikev2.IKEv2_payload_AUTH, notify)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+
+        child, _ = self.generate_auth_payload()
+        proposal = child[ikev2.IKEv2_payload_Proposal].copy()
+        proposal.SPI = os.urandom(4)
+        tsi, tsr = self.sa.generate_ts(self.p.ts_is_ip4)
+        request = (
+            ikev2.IKEv2_payload_Nonce(load=os.urandom(32), next_payload="SA")
+            / ikev2.IKEv2_payload_SA(prop=proposal, next_payload="TSi")
+            / ikev2.IKEv2_payload_TSi(
+                number_of_TSs=len(tsi), traffic_selector=tsi, next_payload="TSr"
+            )
+            / ikev2.IKEv2_payload_TSr(number_of_TSs=len(tsr), traffic_selector=tsr)
+        )
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            id=self.sa.new_msg_id(),
+            flags="Initiator",
+            exch_type="CREATE_CHILD_SA",
+        )
+        packet = self.create_packet(
+            self.pg0, self.encrypt_ike_msg(header, request, "Nonce")
+        )
+        reply = self.get_ike_header(self.send_and_expect(self.pg0, packet, self.pg0)[0])
+        self.assertEqual(reply.exch_type, 36)  # CREATE_CHILD_SA
+        self.assertIn("Response", reply.flags)
+        self.assertEqual(reply.id, header.id)
+
+
+@unittest.skipIf(
+    "gre" in config.excluded_plugins, "Exclude tests depending on GRE plugin"
+)
+class TestResponderChildDeleteFailure(TestResponderPsk):
+    """A failed Child SA batch Delete is refused and can be repeated.
+
+    RFC 7296 section 1.4 requires a response to every INFORMATIONAL request;
+    section 2.25 gives TEMPORARY_FAILURE for a request that cannot be
+    completed right now.
+    """
+
+    use_transport_mode = True
+    gre_tunnel = True
+
+    def protected_sa_out(self):
+        protect = self.vapi.ipsec_tunnel_protect_dump(sw_if_index=self.p.tun_itf)
+        return protect[0].tun.sa_out
+
+    def child_count(self):
+        sa_index = self.vapi.ikev2_sa_dump()[0].sa.sa_index
+        return len(self.vapi.ikev2_child_sa_dump(sa_index=sa_index))
+
+    def add_child(self):
+        current = self.sa.child_sas[0]
+        self.sa.child_sas[0] = IKEv2ChildSA(current.local_ts, current.remote_ts, True)
+        self.sa.i_nonce = os.urandom(32)
+        self.pg0.add_stream(self.create_rekey_request(rekey_notify=False))
+        self.pg0.enable_capture()
+        self.pg_start()
+        reply = self.pg0.get_capture(1)[0]
+        sa_payload = ikev2.IKEv2_payload_SA(
+            self.sa.hmac_and_decrypt(self.get_ike_header(reply))
+        )
+        self.sa.child_sas[0].rspi = sa_payload[ikev2.IKEv2_payload_Proposal].SPI
+        return self.sa.child_sas[0]
+
+    def test_responder(self):
+        super().test_responder()
+        first_child = self.sa.child_sas[0]
+        survivor_id = self.protected_sa_out()
+        survivor = next(
+            sa.entry
+            for sa in self.vapi.ipsec_sa_dump()
+            if sa.entry.sad_id == survivor_id
+        )
+        second_child = self.add_child()
+        third_child = self.add_child()
+        current_id = self.protected_sa_out()
+        self.assertNotEqual(current_id, survivor_id)
+        self.assertEqual(self.child_count(), 3)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 6)
+
+        # Removing the survivor's outbound SA makes the second Delete fail.
+        self.vapi.ipsec_sad_entry_del(id=survivor_id)
+
+        def delete_request():
+            header = ikev2.IKEv2(
+                init_SPI=self.sa.ispi,
+                resp_SPI=self.sa.rspi,
+                id=self.sa.new_msg_id(),
+                flags="Initiator",
+                exch_type="INFORMATIONAL",
+            )
+            delete = ikev2.IKEv2_payload_Delete(
+                proto="ESP",
+                SPIsize=4,
+                SPInum=2,
+                SPIs=second_child.ispi + third_child.ispi,
+            )
+            return self.create_packet(
+                self.pg0,
+                self.encrypt_ike_msg(header, delete, "Delete"),
+                self.sa.sport,
+                self.sa.dport,
+                self.sa.natt,
+                self.ip6,
+            )
+
+        # The second pass is a retransmission and gets the same refusal.
+        request = delete_request()
+        for _ in range(2):
+            self.pg0.add_stream(request)
+            self.pg0.enable_capture()
+            self.pg_start()
+            reply = self.get_ike_header(self.pg0.get_capture(1)[0])
+            self.assertEqual(reply.exch_type, 37)
+            self.assertEqual(reply.id, self.sa.msg_id)
+            notify = ikev2.IKEv2_payload_Notify(self.sa.hmac_and_decrypt(reply))
+            self.assertEqual(notify.type, 43)  # TEMPORARY_FAILURE
+            self.assertEqual(self.protected_sa_out(), current_id)
+            # Only the second Child is released; the third keeps its two SAs.
+            self.assertEqual(len(self.vapi.ipsec_sa_dump()), 3)
+            self.assertEqual(self.child_count(), 3)
+
+        VppIpsecSA(
+            self,
+            survivor_id,
+            survivor.spi,
+            survivor.integrity_algorithm,
+            survivor.integrity_key.data[: survivor.integrity_key.length],
+            survivor.crypto_algorithm,
+            survivor.crypto_key.data[: survivor.crypto_key.length],
+            survivor.protocol,
+        ).add_vpp_config()
+
+        # The retry is a new request.
+        self.pg0.add_stream(delete_request())
+        self.pg0.enable_capture()
+        self.pg_start()
+        reply = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(reply.exch_type, 37)
+        deleted = ikev2.IKEv2_payload_Delete(self.sa.hmac_and_decrypt(reply))
+        self.assertEqual(deleted.SPIs, second_child.rspi + third_child.rspi)
+        self.assertEqual(self.protected_sa_out(), survivor_id)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 2)
+        self.assertEqual(self.child_count(), 1)
+        self.sa.child_sas[0] = first_child
+
+
+class TestInitiatorUnusableSigningKey(TemplateInitiator, Ikev2Params):
+    """A local key that cannot sign must not cause an IKE_AUTH request."""
+
+    def config_tc(self):
+        self.config_params(
+            {
+                "is_initiator": False,  # seen from test case perspective
+                # thus vpp is initiator
+                "auth": "rsa-sig",
+                "server-key": "server-key.pem",
+                "client-key": "client-key.pem",
+                "client-cert": "client-cert.pem",
+                "server-cert": "server-cert.pem",
+                "ike-crypto": ("AES-GCM-16ICV", 32),
+                "ike-integ": "NULL",
+                "ike-dh": "3072MODPgr",
+                "ike_transforms": {
+                    "crypto_alg": 20,  # "aes-gcm-16"
+                    "crypto_key_size": 256,
+                    "dh_group": 15,  # "modp-3072"
+                },
+                "esp_transforms": {
+                    "crypto_alg": 12,  # "aes-cbc"
+                    "crypto_key_size": 256,
+                    # "hmac-sha2-256-128"
+                    "integ_alg": 12,
+                },
+                "responder_hostname": {
+                    "hostname": "vpp.responder.org",
+                    "sw_if_index": self.pg0.sw_if_index,
+                },
+            }
+        )
+
+    def tearDown(self):
+        super(IkePeer, self).tearDown()
+        self.p.remove_vpp_config()
+
+    def test_initiator(self):
+        # An Ed25519 key cannot produce the digest-then-sign signature of the
+        # RSA digital signature method, so signing the AUTH payload fails.
+        key_file = os.path.join(self.tempdir, "ed25519-key.pem")
+        with open(key_file, "wb") as f:
+            f.write(
+                Ed25519PrivateKey.generate().private_bytes(
+                    Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+                )
+            )
+        self.vapi.ikev2_set_local_key(key_file=key_file)
+
+        self.pg0.enable_capture()
+        self.pg_start()
+        self.vapi.ikev2_initiate_sa_init(name=self.p.profile_name)
+        self.verify_sa_init_request(self.pg0.get_capture(1)[0])
+        self.send_and_assert_no_replies(self.pg0, self.create_init_response())
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+
+
+class TestResponderUnusableSigningKey(TestResponderRsaSign):
+    """A local key that cannot sign makes the responder fail authentication."""
+
+    def tearDown(self):
+        super(IkePeer, self).tearDown()
+        self.p.remove_vpp_config()
+
+    def verify_sa_auth_resp(self, packet):
+        ih = self.get_ike_header(packet)
+        self.assertEqual(ih.exch_type, 35)  # IKE_AUTH
+        self.assertIn("Response", ih.flags)
+        notify = ikev2.IKEv2_payload_Notify(self.sa.hmac_and_decrypt(ih))
+        self.assertEqual(notify.type, 24)  # AUTHENTICATION_FAILED
+        self.assertFalse(notify.haslayer(ikev2.IKEv2_payload_AUTH))
+
+    def test_responder(self):
+        key_file = os.path.join(self.tempdir, "ed25519-key.pem")
+        with open(key_file, "wb") as f:
+            f.write(
+                Ed25519PrivateKey.generate().private_bytes(
+                    Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+                )
+            )
+        self.vapi.ikev2_set_local_key(key_file=key_file)
+
+        self.send_sa_init_req()
+        self.send_sa_auth()
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+
+
+class TestResponderTruncatedPskAuth(TemplateResponder, Ikev2Params):
+    """A shared-key AUTH payload shorter than the PRF output is rejected."""
+
+    auth_len = 1
+
+    def config_tc(self):
+        self.config_params()
+
+    def tearDown(self):
+        super(IkePeer, self).tearDown()
+        self.p.remove_vpp_config()
+
+    def verify_sa_auth_resp(self, packet):
+        ih = self.get_ike_header(packet)
+        self.assertEqual(ih.exch_type, 35)  # IKE_AUTH
+        self.assertIn("Response", ih.flags)
+        notify = ikev2.IKEv2_payload_Notify(self.sa.hmac_and_decrypt(ih))
+        self.assertEqual(notify.type, 24)  # AUTHENTICATION_FAILED
+
+    def test_responder(self):
+        self.send_sa_init_req()
+        self.sa.auth_data = self.sa.auth_data[: self.auth_len]
+        self.send_sa_auth()
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+
+
+class TestResponderEmptyPskAuth(TestResponderTruncatedPskAuth):
+    """A shared-key AUTH payload without data is rejected."""
+
+    auth_len = 0
+
+
+class TestResponderBadNonceSize(TemplateResponder, Ikev2Params):
+    """An IKE_SA_INIT request with a nonce of a wrong size is dropped."""
+
+    def config_tc(self):
+        self.config_params()
+
+    def tearDown(self):
+        super(IkePeer, self).tearDown()
+        self.p.remove_vpp_config()
+
+    def test_responder(self):
+        # RFC 7296, 3.9: a nonce is 16 to 256 octets long
+        for size in (0, 15, 257):
+            msg = ikev2.IKEv2(
+                init_SPI=self.sa.ispi, flags="Initiator", exch_type="IKE_SA_INIT"
+            ) / ikev2.IKEv2_payload_Nonce(load=bytes(size))
+            packet = self.create_packet(
+                self.pg0, msg, self.sa.sport, self.sa.dport, self.sa.natt, self.ip6
+            )
+            self.send_and_assert_no_replies(self.pg0, packet)
+            self.assertEqual(len(self.vapi.ikev2_sa_dump()), 0)
+
+
+class TestResponderShortAuthPayload(TemplateResponder, Ikev2Params):
+    """An AUTH payload shorter than its own header is rejected."""
+
+    def config_tc(self):
+        self.config_params()
+
+    def tearDown(self):
+        super(IkePeer, self).tearDown()
+        self.p.remove_vpp_config()
+
+    def test_responder(self):
+        self.send_sa_init_req()
+        # A generic payload header only: no method, no reserved bytes, no data.
+        plain = ikev2.IKEv2_payload_IDi(
+            next_payload="AUTH", IDtype=self.sa.id_type, load=self.sa.i_id
+        ) / Raw(b"\x00\x00\x00\x04")
+        header = ikev2.IKEv2(
+            init_SPI=self.sa.ispi,
+            resp_SPI=self.sa.rspi,
+            id=self.sa.new_msg_id(),
+            flags="Initiator",
+            exch_type="IKE_AUTH",
+        )
+        packet = self.create_packet(
+            self.pg0,
+            self.encrypt_ike_msg(header, plain, "IDi"),
+            self.sa.sport,
+            self.sa.dport,
+            self.sa.natt,
+            self.ip6,
+        )
+        self.send_and_assert_no_replies(self.pg0, packet)
+        self.assertEqual(len(self.vapi.ikev2_sa_dump()), 0)
+        self.assertEqual(len(self.vapi.ipsec_sa_dump()), 0)
+
+
+class TestResponderInitRetransmit(TemplateResponder, Ikev2Params):
+    """Only a request with the same nonce is answered as a retransmission."""
+
+    def config_tc(self):
+        self.config_params()
+
+    def tearDown(self):
+        super(IkePeer, self).tearDown()
+        self.p.remove_vpp_config()
+
+    def send_init(self, nonce):
+        msg = ikev2.IKEv2(
+            init_SPI=self.sa.ispi, flags="Initiator", exch_type="IKE_SA_INIT"
+        ) / ikev2.IKEv2_payload_Nonce(load=nonce)
+        packet = self.create_packet(
+            self.pg0, msg, self.sa.sport, self.sa.dport, self.sa.natt, self.ip6
+        )
+        self.pg0.add_stream(packet)
+        self.pg0.enable_capture()
+        self.pg_start()
+
+    def n_init_retransmit(self):
+        return sum(s.sa.stats.n_init_sa_retransmit for s in self.vapi.ikev2_sa_dump())
+
+    def test_responder(self):
+        self.send_sa_init_req()
+        self.assertEqual(self.n_init_retransmit(), 0)
+        # no nonce, a prefix of the nonce, the nonce followed by more data
+        for nonce in (b"", self.sa.i_nonce[:1], self.sa.i_nonce + b"\x00"):
+            self.send_init(nonce)
+            self.assertEqual(self.n_init_retransmit(), 0)
+        self.send_init(self.sa.i_nonce)
+        self.assertEqual(self.n_init_retransmit(), 1)
 
 
 class TestResponderInvalidNewChildModp(TestResponderPsk):
@@ -3221,6 +4851,34 @@ class TestResponderInvalidEcp256(TestResponderShortEcp256):
     invalid_ke_length = None
 
 
+class TestResponderMalformedProposal(TestResponderPsk):
+    """A Proposal length that disagrees with its content must be rejected."""
+
+    def verify_counters(self):
+        # The rejected requests also count as received IKE_SA_INIT requests.
+        pass
+
+    def test_responder(self):
+        # (more proposals follow, proposal length) around the 8-octet Proposal
+        for more, length in ((2, 0), (0, 0), (2, 7), (0, 7), (2, 9), (0, 9)):
+            proposal = bytes([more, 0]) + length.to_bytes(2, "big") + b"\x01\x01\0\0"
+            payload = bytes([0, 0]) + (4 + len(proposal)).to_bytes(2, "big") + proposal
+            header = ikev2.IKEv2(
+                init_SPI=os.urandom(8),
+                flags="Initiator",
+                exch_type="IKE_SA_INIT",
+                next_payload="SA",
+                length=28 + len(payload),
+            )
+            self.pg0.add_stream(
+                self.create_packet(self.pg0, raw(header) + payload, 500, 500)
+            )
+            self.pg0.enable_capture()
+            self.pg_start()
+            self.assertEqual(len(self.vapi.ikev2_sa_dump()), 0)
+        super().test_responder()
+
+
 class TestInitiatorLongEcp384(TestInitiatorShortEcp384):
     """An ECP-384 response with a trailing byte must be rejected."""
 
@@ -3231,6 +4889,33 @@ class TestResponderLongEcp256(TestResponderShortEcp256):
     """An ECP-256 request with a trailing byte must be rejected."""
 
     append_ke_byte = True
+
+
+class TestInitiatorResponseCache(TestInitiatorPsk):
+    """Local requests must not replace the cached response to a peer request."""
+
+    def test_initiator(self):
+        super().test_initiator()
+        request = self.create_empty_request()
+        invalid = request.copy()
+        encrypted = bytes(invalid[UDP].payload)
+        invalid[UDP].remove_payload()
+        invalid /= Raw(encrypted[:-1] + bytes([encrypted[-1] ^ 1]))
+        self.send_and_assert_no_replies(self.pg0, invalid)
+        self.pg0.add_stream(request)
+        self.pg0.enable_capture()
+        self.pg_start()
+        response = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(response.exch_type, 37)
+        ispi = int.from_bytes(self.sa.child_sas[0].ispi, "little")
+        self.pg0.enable_capture()
+        self.vapi.ikev2_initiate_rekey_child_sa(ispi=ispi)
+        self.pg0.get_capture(1)
+        self.pg0.add_stream(request)
+        self.pg0.enable_capture()
+        self.pg_start()
+        replay = self.get_ike_header(self.pg0.get_capture(1)[0])
+        self.assertEqual(bytes(replay), bytes(response))
 
 
 class TestMalformedMessages(TemplateResponder, Ikev2Params):

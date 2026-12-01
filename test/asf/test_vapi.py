@@ -40,13 +40,13 @@ class VAPITestCase(VppAsfTestCase):
             raise Exception("Timeout! Worker did not finish in %ss" % timeout)
         self.assert_equal(worker.result, 0, "Binary test return code")
 
-    def test_vapi_c_shm(self):
-        """run C VAPI tests (over shared memory)"""
-        self.run_vapi_c(self.get_api_segment_prefix(), "shm")
+    def test_vapi_c_memfd(self):
+        """run C VAPI tests (messages through the memfd region)"""
+        self.run_vapi_c(self.get_api_sock_path(), "memfd")
 
-    def test_vapi_c_uds(self):
-        """run C VAPI tests (over unix domain socket)"""
-        self.run_vapi_c(self.get_api_sock_path(), "uds")
+    def test_vapi_c_socket(self):
+        """run C VAPI tests (messages over the api socket)"""
+        self.run_vapi_c(self.get_api_sock_path(), "socket")
 
     def run_vapi_cpp(self, path, transport):
         """run C++ VAPI tests"""
@@ -69,13 +69,13 @@ class VAPITestCase(VppAsfTestCase):
             raise Exception("Timeout! Worker did not finish in %ss" % timeout)
         self.assert_equal(worker.result, 0, "Binary test return code")
 
-    def test_vapi_cpp_shm(self):
-        """run C++ VAPI tests (over shared memory)"""
-        self.run_vapi_cpp(self.get_api_segment_prefix(), "shm")
+    def test_vapi_cpp_memfd(self):
+        """run C++ VAPI tests (messages through the memfd region)"""
+        self.run_vapi_cpp(self.get_api_sock_path(), "memfd")
 
-    def test_vapi_cpp_uds(self):
-        """run C++ VAPI tests (over unix domain socket)"""
-        self.run_vapi_cpp(self.get_api_sock_path(), "uds")
+    def test_vapi_cpp_socket(self):
+        """run C++ VAPI tests (messages over the api socket)"""
+        self.run_vapi_cpp(self.get_api_sock_path(), "socket")
 
 
 if __name__ == "__main__":

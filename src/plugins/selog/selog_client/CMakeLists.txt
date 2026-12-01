@@ -2,8 +2,12 @@ add_vpp_library(selog_client
   SOURCES
   selog_client.c
 
+  # generated for the plugin in the parent directory
+  API_FILES
+  ../selog.api
+
   LINK_LIBRARIES
-  vppinfra svm vlibmemoryclient rt pthread
+  vppinfra svm vlibapi rt pthread
 
   DEPENDS
   selog_plugin_api_headers

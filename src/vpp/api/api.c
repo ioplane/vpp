@@ -40,7 +40,7 @@
 #include <vlib/vlib.h>
 #include <vlib/unix/unix.h>
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
 #undef BIHASH_TYPE
 #undef __included_bihash_template_h__
@@ -98,16 +98,15 @@ vl_api_show_version_t_handler (vl_api_show_version_t * mp)
   char *vpe_api_get_version (void);
   char *vpe_api_get_build_date (void);
 
-  REPLY_MACRO2(VL_API_SHOW_VERSION_REPLY,
-  ({
-    strncpy ((char *) rmp->program, "vpe", ARRAY_LEN(rmp->program)-1);
-    strncpy ((char *) rmp->build_directory, vpe_api_get_build_directory(),
-             ARRAY_LEN(rmp->build_directory)-1);
-    strncpy ((char *) rmp->version, vpe_api_get_version(),
-             ARRAY_LEN(rmp->version)-1);
-    strncpy ((char *) rmp->build_date, vpe_api_get_build_date(),
-             ARRAY_LEN(rmp->build_date)-1);
-  }));
+  REPLY_MACRO2_END (VL_API_SHOW_VERSION_REPLY, ({
+		      strncpy ((char *) rmp->program, "vpe", ARRAY_LEN (rmp->program) - 1);
+		      strncpy ((char *) rmp->build_directory, vpe_api_get_build_directory (),
+			       ARRAY_LEN (rmp->build_directory) - 1);
+		      strncpy ((char *) rmp->version, vpe_api_get_version (),
+			       ARRAY_LEN (rmp->version) - 1);
+		      strncpy ((char *) rmp->build_date, vpe_api_get_build_date (),
+			       ARRAY_LEN (rmp->build_date) - 1);
+		    }));
 }
 
 static void
@@ -115,9 +114,8 @@ vl_api_show_vpe_system_time_t_handler (vl_api_show_vpe_system_time_t *mp)
 {
   int rv = 0;
   vl_api_show_vpe_system_time_reply_t *rmp;
-  REPLY_MACRO2 (
-    VL_API_SHOW_VPE_SYSTEM_TIME_REPLY,
-    ({ rmp->vpe_system_time = clib_host_to_net_f64 (unix_time_now ()); }));
+  REPLY_MACRO2_END (VL_API_SHOW_VPE_SYSTEM_TIME_REPLY,
+		    ({ rmp->vpe_system_time = clib_host_to_net_f64 (unix_time_now ()); }));
 }
 
 static void
@@ -136,11 +134,11 @@ show_log_details (vl_api_registration_t * reg, u32 context,
 
   rmp = vl_msg_api_alloc (msg_size);
   clib_memset (rmp, 0, msg_size);
-  rmp->_vl_msg_id = ntohs (VL_API_LOG_DETAILS + msg_id_base);
+  rmp->_vl_msg_id = VL_API_LOG_DETAILS + msg_id_base;
 
   rmp->context = context;
   rmp->timestamp = clib_host_to_net_f64 (timestamp);
-  rmp->level = htonl (*level);
+  rmp->level = *level;
 
   memcpy (rmp->msg_class, msg_class, class_len - 1);
   memcpy (rmp->message, message, message_len - 1);
@@ -148,7 +146,7 @@ show_log_details (vl_api_registration_t * reg, u32 context,
   ASSERT (0 == rmp->msg_class[class_len - 1]);
   ASSERT (0 == rmp->message[message_len - 1]);
 
-  vl_api_send_msg (reg, (u8 *) rmp);
+  vl_api_send_msg_end (reg, rmp);
 }
 
 static void
@@ -183,36 +181,6 @@ vl_api_log_dump_t_handler (vl_api_log_dump_t * mp)
       i = (i + 1) % lm->size;
     }
 
-}
-
-#define BOUNCE_HANDLER(nn)                                              \
-static void vl_api_##nn##_t_handler (                                   \
-    vl_api_##nn##_t *mp)                                                \
-{                                                                       \
-    vpe_client_registration_t *reg;                                     \
-    vpe_api_main_t * vam = &vpe_api_main;                               \
-    svm_queue_t * q;                                     \
-                                                                        \
-    /* One registration only... */                                      \
-    pool_foreach (reg, vam->nn##_registrations)                          \
-    ({                                                                  \
-        q = vl_api_client_index_to_input_queue (reg->client_index);     \
-        if (q) {                                                        \
-            /*                                                          \
-             * If the queue is stuffed, turf the msg and complain       \
-             * It's unlikely that the intended recipient is             \
-             * alive; avoid deadlock at all costs.                      \
-             */                                                         \
-            if (q->cursize == q->maxsize) {                             \
-                clib_warning ("ERROR: receiver queue full, drop msg");  \
-                vl_msg_api_free (mp);                                   \
-                return;                                                 \
-            }                                                           \
-            vl_msg_api_send_shmem (q, (u8 *)&mp);                       \
-            return;                                                     \
-        }                                                               \
-    }));                                                                \
-    vl_msg_api_free (mp);                                               \
 }
 
 /*
@@ -256,7 +224,7 @@ vpe_api_init (vlib_main_t * vm)
 #undef _
 
   vl_set_memory_region_name ("/vpe-api");
-  vl_mem_api_enable_disable (vm, 1 /* enable it */ );
+  vlib_api_enable_disable (vm, 1 /* enable it */);
 
   return 0;
 }

@@ -5,6 +5,7 @@
 #include <vnet/vnet.h>
 #include <vnet/dev/dev.h>
 #include <vnet/dev/counters.h>
+#include <vnet/dev/bus/pci.h>
 #include <vnet/ethernet/ethernet.h>
 #include <octeon.h>
 
@@ -64,14 +65,6 @@ static clib_arg_t oct_port_args[] = {
     .default_val.boolean = false,
   },
   {
-    .name = "rss_flow_key",
-    .desc = "RSS Flow Key Bitmap",
-    .type = CLIB_ARG_TYPE_HEX32,
-    .default_val.uint32 = FLOW_KEY_TYPE_IPV4 | FLOW_KEY_TYPE_IPV6 |
-			  FLOW_KEY_TYPE_TCP | FLOW_KEY_TYPE_UDP |
-			  FLOW_KEY_TYPE_SCTP,
-  },
-  {
     .name = "switch_header_type",
     .desc = "Type of header used by underlying switch (none, edsa, higig, "
 	    "len_90b, exdsa, vlan_exdsa)",
@@ -96,26 +89,6 @@ static clib_arg_t oct_port_args_rvu_vf[] = {
     .desc = "Enable ethernet pause frame support",
     .type = CLIB_ARG_TYPE_BOOL,
     .default_val.boolean = false,
-  },
-  {
-    .name = "rss_flow_key",
-    .desc = "RSS Flow Key Bitmap",
-    .type = CLIB_ARG_TYPE_HEX32,
-    .default_val.uint32 = FLOW_KEY_TYPE_IPV4 | FLOW_KEY_TYPE_IPV6 | FLOW_KEY_TYPE_TCP |
-			  FLOW_KEY_TYPE_UDP | FLOW_KEY_TYPE_SCTP,
-  },
-  {
-    .type = CLIB_ARG_END,
-  },
-};
-
-static clib_arg_t oct_port_args_lbk_sdp[] = {
-  {
-    .name = "rss_flow_key",
-    .desc = "RSS Flow Key Bitmap",
-    .type = CLIB_ARG_TYPE_HEX32,
-    .default_val.uint32 = FLOW_KEY_TYPE_IPV4 | FLOW_KEY_TYPE_IPV6 | FLOW_KEY_TYPE_TCP |
-			  FLOW_KEY_TYPE_UDP | FLOW_KEY_TYPE_SCTP,
   },
   {
     .type = CLIB_ARG_END,
@@ -190,10 +163,31 @@ static const u32 oct_mac_modes[CGX_MODE_MAX + 1] = {
   [ETH_MODE_10G_QXGMII_BIT] = VNET_HW_IF_SPEED_10G,
 };
 
+static struct
+{
+  u16 device_id;
+  u8 is_vf;
+  char *description;
+} oct_dev_ids[] = {
+  { 0xa063, 0, "Marvell Octeon Resource Virtualization Unit PF" },
+  { 0xa064, 1, "Marvell Octeon Resource Virtualization Unit VF" },
+  { 0xa0f8, 1, "Marvell Octeon Loopback Unit VF" },
+  { 0xa0f7, 1, "Marvell Octeon System DPI Packet Interface Unit VF" },
+};
+
 static u8 *
 oct_probe (vlib_main_t *vm, vnet_dev_probe_args_t *args)
 {
-  return oct_dev_probe (args, 0);
+  vnet_dev_bus_pci_device_info_t *di = args->device_info;
+
+  if (di->vendor_id != 0x177d)
+    return 0;
+
+  FOREACH_ARRAY_ELT (d, oct_dev_ids)
+    if (d->device_id == di->device_id)
+      return format (0, "%s", d->description);
+
+  return 0;
 }
 
 static vnet_dev_rv_t
@@ -220,7 +214,7 @@ static clib_arg_t *
 oct_dev_get_port_args (oct_device_t *cd)
 {
   if (roc_nix_is_lbk (cd->nix) || roc_nix_is_sdp (cd->nix))
-    return oct_port_args_lbk_sdp;
+    return 0;
   else if (!roc_nix_is_pf (cd->nix))
     return oct_port_args_rvu_vf;
   else
@@ -301,6 +295,7 @@ oct_init_nix (vlib_main_t *vm, vnet_dev_t *dev)
         .max_supported_rx_frame_size = roc_nix_max_pkt_len (cd->nix) + VNET_DEV_ETH_FCS_LEN,
 	.caps = {
 	  .rss = 1,
+	  .mac_filter = 1,
 	},
 	.speed_caps = oct_nix_get_speed_capa (dev),
 	.rx_offloads = {
@@ -310,6 +305,22 @@ oct_init_nix (vlib_main_t *vm, vnet_dev_t *dev)
 	  .ip4_cksum = 1,
 	  .tcp_cksum = 1,
 	  .udp_cksum = 1,
+	},
+	/* classes other than ipv4 with npc rules when they differ from their parent */
+	.rss_caps = {
+	  .classes = {
+	    [VNET_DEV_RSS_CLASS_IP4] = VNET_DEV_RSS_CLASS_CAPS_ANY (
+	      VNET_DEV_RSS_FIELDS_MASK & ~VNET_DEV_RSS_FIELDS_INNER, 1),
+	    [VNET_DEV_RSS_CLASS_IP6] = VNET_DEV_RSS_CLASS_CAPS_ANY (
+	      VNET_DEV_RSS_FIELDS_MASK & ~VNET_DEV_RSS_FIELDS_INNER, 1),
+	    [VNET_DEV_RSS_CLASS_IP4_TCP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP4_UDP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP4_SCTP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP6_TCP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP6_UDP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	    [VNET_DEV_RSS_CLASS_IP6_SCTP] = VNET_DEV_RSS_CLASS_CAPS_ANY (VNET_DEV_RSS_FIELDS_4_TUPLE, 1),
+	  },
+	  .functions = VNET_DEV_RSS_FUNCTION (TOEPLITZ),
 	},
 
       },
@@ -330,8 +341,8 @@ oct_init_nix (vlib_main_t *vm, vnet_dev_t *dev)
         .stop = oct_port_stop,
         .config_change = oct_port_cfg_change,
         .config_change_validate = oct_port_cfg_change_validate,
-        .format_status = format_oct_port_status,
-        .format_flow = format_oct_port_flow,
+        .styled_format_status = styled_format_oct_port_status,
+        .styled_format_flow = styled_format_oct_port_flow,
         .clear_counters = oct_port_clear_counters,
       },
       .data_size = sizeof (oct_port_t),
@@ -351,7 +362,7 @@ oct_init_nix (vlib_main_t *vm, vnet_dev_t *dev)
       .ops = {
         .alloc = oct_rx_queue_alloc,
         .free = oct_rx_queue_free,
-	.format_info = format_oct_rxq_info,
+	.styled_format_info = styled_format_oct_rxq_info,
         .clear_counters = oct_rxq_clear_counters,
       },
     },
@@ -366,7 +377,7 @@ oct_init_nix (vlib_main_t *vm, vnet_dev_t *dev)
       .ops = {
         .alloc = oct_tx_queue_alloc,
         .free = oct_tx_queue_free,
-	.format_info = format_oct_txq_info,
+	.styled_format_info = styled_format_oct_txq_info,
         .clear_counters = oct_txq_clear_counters,
       },
     },
@@ -396,7 +407,9 @@ oct_init (vlib_main_t *vm, vnet_dev_t *dev)
   struct npa_aura_s aura = {};
   oct_device_t *cd = vnet_dev_get_data (dev);
   oct_per_thread_data_t *ptd;
+  vlib_pci_config_hdr_t pci_hdr;
   vnet_dev_rv_t rv;
+  int is_vf = 0;
 
   /*
    * Drivers config arguments should be initialized by this time
@@ -405,7 +418,15 @@ oct_init (vlib_main_t *vm, vnet_dev_t *dev)
   if (!oct_main.is_config_done)
     oct_main.is_config_done = 1;
 
-  rv = oct_dev_pci_init (vm, dev, 0);
+  rv = vnet_dev_pci_read_config_header (vm, dev, &pci_hdr);
+  if (rv != VNET_DEV_OK)
+    return rv;
+
+  FOREACH_ARRAY_ELT (d, oct_dev_ids)
+    if (d->device_id == pci_hdr.device_id)
+      is_vf = d->is_vf;
+
+  rv = oct_dev_pci_init (vm, dev, is_vf);
   if (rv != VNET_DEV_OK)
     return rv;
 
@@ -569,7 +590,7 @@ oct_driver_init (vlib_main_t *vm, vnet_dev_driver_t *drv __clib_unused)
 }
 
 VNET_DEV_REGISTER_DRIVER (octeon_net) = {
-  .name = "octeon_net",
+  .name = "octeon-net",
   .description = "Marvell Octeon network",
   .bus = "pci",
   .device = {

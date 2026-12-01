@@ -11,6 +11,9 @@
 #define MACTIME_RANGE_TYPE_DROP 0
 #define MACTIME_RANGE_TYPE_ALLOW 1
 
+/* the API has a 64 byte string for the name, including the terminating zero */
+#define MACTIME_DEVICE_NAME_MAX_LEN 63
+
 typedef struct
 {
   u8 *device_name;
@@ -29,6 +32,5 @@ typedef struct
 #define MACTIME_DEVICE_FLAG_DYNAMIC_DROP	(1<<2)
 #define MACTIME_DEVICE_FLAG_DYNAMIC_ALLOW	(1<<3)
 #define MACTIME_DEVICE_FLAG_DYNAMIC_ALLOW_QUOTA	(1<<4)
-#define MACTIME_DEVICE_FLAG_DROP_UDP_10001      (1<<5)
 
 #endif /* included_mactime_device_h */

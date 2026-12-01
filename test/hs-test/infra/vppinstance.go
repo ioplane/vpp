@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -18,7 +20,6 @@ import (
 
 	"go.fd.io/govpp/binapi/ethernet_types"
 
-	"github.com/edwarnicke/exechelper"
 	. "github.com/onsi/ginkgo/v2"
 	"github.com/sirupsen/logrus"
 
@@ -90,6 +91,7 @@ const (
 	defaultCliSocketFilePath = "/var/run/vpp/cli.sock"
 	defaultApiSocketFilePath = "/var/run/vpp/api.sock"
 	defaultLogFilePath       = "/var/log/vpp/vpp.log"
+	startupConfigFilePath    = "/etc/vpp/startup.conf"
 	Consistent_qp            = 256
 
 	pcapTraceFileName              = "vppTest.pcap"
@@ -130,18 +132,6 @@ func (vpp *VppInstance) getCliSocket() string {
 	return fmt.Sprintf("%s%s", vpp.Container.GetContainerWorkDir(), defaultCliSocketFilePath)
 }
 
-func (vpp *VppInstance) getRunDir() string {
-	return vpp.Container.GetContainerWorkDir() + "/var/run/vpp"
-}
-
-func (vpp *VppInstance) getLogDir() string {
-	return vpp.Container.GetContainerWorkDir() + "/var/log/vpp"
-}
-
-func (vpp *VppInstance) getEtcDir() string {
-	return vpp.Container.GetContainerWorkDir() + "/etc/vpp"
-}
-
 // Appends a string to '[host-work-dir]/cli-config.conf'.
 // Creates the conf file if it doesn't exist. Used for dry-run mode.
 func (vpp *VppInstance) AppendToCliConfig(vppCliConfig string) {
@@ -153,19 +143,44 @@ func (vpp *VppInstance) AppendToCliConfig(vppCliConfig string) {
 	AssertNil(err)
 }
 
+func (vpp *VppInstance) writeStartupConfig(startupFileName, contents string) error {
+	c := vpp.Container
+	runDir := path.Dir(defaultCliSocketFilePath)
+	logDir := path.Dir(defaultLogFilePath)
+	configDir := path.Dir(startupConfigFilePath)
+
+	if hostWorkDir := c.GetHostWorkDir(); hostWorkDir != "" {
+		for _, dir := range []string{runDir, logDir, configDir} {
+			hostDir := filepath.Join(hostWorkDir, dir)
+			if info, err := os.Stat(hostDir); err == nil && info.IsDir() {
+				continue
+			}
+			if err := os.MkdirAll(hostDir, 0755); err != nil {
+				return err
+			}
+			// Match mkdir -m 777 on each leaf directory regardless of umask.
+			if err := os.Chmod(hostDir, 0777); err != nil {
+				return err
+			}
+		}
+		return c.CreateFileInWorkDir(startupConfigFilePath, contents)
+	}
+
+	workDir := c.GetContainerWorkDir()
+	output, err := c.Exec(false, "mkdir -m 777 -p %q %q %q",
+		path.Join(workDir, runDir), path.Join(workDir, logDir), path.Join(workDir, configDir))
+	if err != nil {
+		return fmt.Errorf("create VPP startup directories in %s: %w (%s)", c.Name, err, output)
+	}
+	return c.CreateFile(startupFileName, contents)
+}
+
 func (vpp *VppInstance) Start() error {
 	containerWorkDir := vpp.Container.GetContainerWorkDir()
 	var cliConfig string
 	if *DryRun {
 		cliConfig = fmt.Sprintf("exec %s/cli-config.conf", containerWorkDir)
 	}
-
-	o, err := vpp.Container.Exec(false, "mkdir -m 777 -p "+vpp.getRunDir())
-	AssertNil(err, o)
-	o, err = vpp.Container.Exec(false, "mkdir -m 777 -p "+vpp.getLogDir())
-	AssertNil(err, o)
-	o, err = vpp.Container.Exec(false, "mkdir -m 777 -p "+vpp.getEtcDir())
-	AssertNil(err, o)
 
 	// formatting a log message allocates a string that vlib_log keeps in its
 	// ring buffer, which the mem-leak report then sees as a live allocation
@@ -174,7 +189,6 @@ func (vpp *VppInstance) Start() error {
 		logLevel = "disabled"
 	}
 
-	// Create startup.conf inside the container
 	configContent := fmt.Sprintf(
 		vppConfigTemplate,
 		containerWorkDir,
@@ -188,19 +202,22 @@ func (vpp *VppInstance) Start() error {
 	for _, c := range vpp.AdditionalConfig {
 		configContent += c.ToString()
 	}
-	startupFileName := vpp.getEtcDir() + "/startup.conf"
-	vpp.Container.CreateFile(startupFileName, configContent)
+	startupFileName := path.Join(containerWorkDir, startupConfigFilePath)
+	if err := vpp.writeStartupConfig(startupFileName, configContent); err != nil {
+		return fmt.Errorf("write VPP startup config for %s: %w", vpp.Container.Name, err)
+	}
 
 	// create wrapper script for vppctl with proper CLI socket path
-	cliContent := "#!/usr/bin/bash\nvppctl -s " + vpp.getRunDir() + "/cli.sock"
-	vppcliFileName := "/usr/bin/vppcli"
-	vpp.Container.CreateFile(vppcliFileName, cliContent)
-	vpp.Container.Exec(false, "chmod 0755 "+vppcliFileName)
+	cliSocket := vpp.getCliSocket()
+	cliContent := "#!/usr/bin/bash\nvppctl -s " + cliSocket
+	if err := vpp.Container.createFileWithMode("/usr/bin/vppcli", cliContent, 0755); err != nil {
+		return err
+	}
 
 	if *DryRun {
 		Log("%s* Commands to start VPP and VPPCLI:", Colors.pur)
-		Log("vpp -c %s/startup.conf", vpp.getEtcDir())
-		Log("vppcli (= vppctl -s %s/cli.sock)%s\n", vpp.getRunDir(), Colors.rst)
+		Log("vpp -c %s", startupFileName)
+		Log("vppcli (= vppctl -s %s)%s\n", cliSocket, Colors.rst)
 		return nil
 	}
 
@@ -292,22 +309,14 @@ func (vpp *VppInstance) Stop() {
 func (vpp *VppInstance) Vppctl(command any, arguments ...any) string {
 	defer GinkgoRecover()
 
-	var vppCliCommand string
-	if len(arguments) > 0 {
-		vppCliCommand = fmt.Sprintf(fmt.Sprint(command), arguments...)
-	} else {
-		vppCliCommand = fmt.Sprint(command)
-	}
+	vppCliCommand := formatExecCommand(command, arguments)
 
 	if *DryRun {
 		vpp.AppendToCliConfig(vppCliCommand)
 		return fmt.Sprintf("Command added to '%s/cli-config.conf': %s", vpp.Container.GetContainerWorkDir(), vppCliCommand)
 	}
 
-	containerExecCommand := fmt.Sprintf("docker exec --detach=false %[1]s vppctl -s %[2]s %[3]s",
-		vpp.Container.Name, vpp.getCliSocket(), vppCliCommand)
-	Log(containerExecCommand)
-	output, err := exechelper.CombinedOutput(containerExecCommand)
+	output, err := vpp.Container.Exec(false, "vppctl -s %q %s", vpp.getCliSocket(), vppCliCommand)
 
 	// If an error occurs, retrieve the caller function's name.
 	// If retrieving the caller name fails, fail without any extra steps.
@@ -328,7 +337,7 @@ func (vpp *VppInstance) Vppctl(command any, arguments ...any) string {
 		}
 	}
 
-	return string(output)
+	return output
 }
 
 func (vpp *VppInstance) GetSessionStat(stat string) int {
@@ -891,10 +900,18 @@ var defaultMemLeakReportNoiseFrames = []string{
 // specific caller. Frames must be adjacent, callee first. Traceback is capped at
 // 12 frames, so anchor pairs deep in the stack.
 var defaultMemLeakReportNoiseFramePairs = [][2]string{
+	// The trace dump captures its own output path before freeing it.
+	{"format", "save_memory_trace"},
+	// Timer wheels retain the fast-slot bitmap for reuse.
+	{"clib_bitmap_set", "timer_add"},
 	// per worker scratch vectors, grow to a high-water mark and are never freed
-	{"_vec_validate", "session_tx_fifo_read_and_snd_i"},
-	// per worker event pool free indices, same
+	{"_vec_validate", "session_tx_burst_inline"},
+	// the same in release builds, which inline the validate into the helpers
+	{"_vec_realloc_internal", "session_tx_burst_stream"},
+	{"_vec_realloc_internal", "session_tx_burst_dgram"},
+	// These pools retain their free bitmap and free-index vector for reuse.
 	{"_pool_put_index", "session_event_dispatch_io"},
+	{"_pool_put_index", "hcs_session_free"},
 }
 
 // memTraceIsReportNoise reports whether a trace is expected noise and what matched.
@@ -937,41 +954,72 @@ func memTracesSuppressReportNoise(traces []VppMemTrace) []VppMemTrace {
 // MemLeakCheck compares memory traces at different point in time, analyzes if memory leaks happen and produces report
 // Returns total leaked bytes and allocations.
 func (vpp *VppInstance) MemLeakCheck(first, second []VppMemTrace) (int, int) {
-	totalBytes := 0
-	totalCounts := 0
-	trace1 := memTracesSuppressReportNoise(first)
-	trace2 := memTracesSuppressReportNoise(second)
-	report := ""
-	for i := range trace2 {
-		match := false
-		for j := range trace1 {
-			if trace1[j].Sample == trace2[i].Sample {
-				if trace2[i].Size > trace1[j].Size {
-					deltaBytes := trace2[i].Size - trace1[j].Size
-					deltaCounts := trace2[i].Count - trace1[j].Count
-					report += fmt.Sprintf("grow %d byte(s) in %d allocation(s) from:\n", deltaBytes, deltaCounts)
-					for j := 0; j < len(trace2[i].Traceback); j++ {
-						report += fmt.Sprintf("\t#%d %s\n", j, trace2[i].Traceback[j])
-					}
-					totalBytes += deltaBytes
-					totalCounts += deltaCounts
-				}
-				match = true
-				break
-			}
-		}
-		if !match {
-			report += fmt.Sprintf("\nleak of %d byte(s) in %d allocation(s) from:\n", trace2[i].Size, trace2[i].Count)
-			for j := 0; j < len(trace2[i].Traceback); j++ {
-				report += fmt.Sprintf("\t#%d %s\n", j, trace2[i].Traceback[j])
-			}
-			totalBytes += trace2[i].Size
-			totalCounts += trace2[i].Count
-		}
-	}
+	report, totalBytes, totalCounts := memLeakReport(first, second)
 	summary := fmt.Sprintf("\nSUMMARY: %d byte(s) leaked in %d allocation(s)\n", totalBytes, totalCounts)
 	AddReportEntry(summary, report)
 	return totalBytes, totalCounts
+}
+
+func memTraceKey(trace VppMemTrace) string {
+	if len(trace.Traceback) == 0 {
+		return "s" + trace.Sample
+	}
+	var key strings.Builder
+	key.WriteByte('t')
+	for _, frame := range trace.Traceback {
+		key.WriteString(strconv.Itoa(len(frame)))
+		key.WriteByte(':')
+		key.WriteString(frame)
+	}
+	return key.String()
+}
+
+func memTracesByStack(traces []VppMemTrace) []VppMemTrace {
+	var grouped []VppMemTrace
+	indices := make(map[string]int, len(traces))
+	for _, trace := range traces {
+		key := memTraceKey(trace)
+		index, found := indices[key]
+		if !found {
+			indices[key] = len(grouped)
+			grouped = append(grouped, trace)
+		} else {
+			grouped[index].Size += trace.Size
+			grouped[index].Count += trace.Count
+		}
+	}
+	return grouped
+}
+
+func memLeakReport(first, second []VppMemTrace) (string, int, int) {
+	totalBytes := 0
+	totalCounts := 0
+	trace1 := memTracesByStack(memTracesSuppressReportNoise(first))
+	trace2 := memTracesByStack(memTracesSuppressReportNoise(second))
+	baseline := make(map[string]VppMemTrace, len(trace1))
+	for _, trace := range trace1 {
+		baseline[memTraceKey(trace)] = trace
+	}
+	report := ""
+	for _, trace := range trace2 {
+		deltaBytes, deltaCounts := trace.Size, trace.Count
+		if previous, found := baseline[memTraceKey(trace)]; found {
+			deltaBytes -= previous.Size
+			deltaCounts -= previous.Count
+			if deltaBytes <= 0 {
+				continue
+			}
+			report += fmt.Sprintf("grow %d byte(s) in %d allocation(s) from:\n", deltaBytes, deltaCounts)
+		} else {
+			report += fmt.Sprintf("\nleak of %d byte(s) in %d allocation(s) from:\n", deltaBytes, deltaCounts)
+		}
+		for j, frame := range trace.Traceback {
+			report += fmt.Sprintf("\t#%d %s\n", j, frame)
+		}
+		totalBytes += deltaBytes
+		totalCounts += deltaCounts
+	}
+	return report, totalBytes, totalCounts
 }
 
 // CollectEventLogs saves event logs to the test execution directory

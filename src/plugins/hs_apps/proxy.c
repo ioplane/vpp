@@ -3,7 +3,7 @@
  */
 
 #include <vnet/vnet.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/session/application.h>
 #include <vnet/session/application_interface.h>
 #include <hs_apps/proxy.h>
@@ -470,10 +470,11 @@ common_fifo_tuning_callback (session_t * s, svm_fifo_t * f,
 {
   proxy_main_t *pm = &proxy_main;
 
-  segment_manager_t *sm = segment_manager_get (f->segment_manager);
+  segment_manager_t *sm = segment_manager_get (segment_manager_handle_sm_index (f->segment_handle));
   /* New segments may be created in other threads during this callback, have to
    * get read lock on segment manager. */
-  fifo_segment_t *fs = segment_manager_get_segment_w_lock (sm, f->segment_index);
+  fifo_segment_t *fs = segment_manager_get_segment_w_lock (
+    sm, segment_manager_handle_segment_index (f->segment_handle));
 
   u8 seg_usage = fifo_segment_get_mem_usage (fs);
   u32 fifo_in_use = svm_fifo_max_dequeue_prod (f);
@@ -629,8 +630,7 @@ proxy_http_connect (session_t *s, vnet_connect_args_t *a)
       rv = svm_fifo_peek (s->rx_fifo, msg.data.target_authority_offset,
 			  msg.data.target_authority_len, rx_buf);
       ASSERT (rv == msg.data.target_authority_len);
-      rv = http_parse_authority (rx_buf, msg.data.target_authority_len,
-				 &target_uri);
+      rv = http_parse_connect_authority (rx_buf, msg.data.target_authority_len, &target_uri);
       if (rv)
 	{
 	  PROXY_DBG ("authority parsing failed");
@@ -653,11 +653,6 @@ proxy_http_connect (session_t *s, vnet_connect_args_t *a)
       rv = svm_fifo_peek (s->rx_fifo, msg.data.target_path_offset,
 			  msg.data.target_path_len, rx_buf);
       ASSERT (rv == msg.data.target_path_len);
-      if (http_validate_target_syntax (rx_buf, msg.data.target_path_len, 0, 0))
-	{
-	  PROXY_DBG ("invalid target");
-	  goto bad_req;
-	}
       if (memcmp (rx_buf, masque_udp_uri_prefix, MASQUE_UDP_URI_PREFIX_LEN))
 	{
 	  PROXY_DBG ("uri prefix not match");

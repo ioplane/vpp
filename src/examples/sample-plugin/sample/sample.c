@@ -13,7 +13,7 @@
 #include <sample/sample.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
 #include <sample/sample.api_enum.h>
 #include <sample/sample.api_types.h>
@@ -122,10 +122,9 @@ static void vl_api_sample_macswap_enable_disable_t_handler
   sample_main_t * sm = &sample_main;
   int rv;
 
-  rv = sample_macswap_enable_disable (sm, ntohl(mp->sw_if_index), 
-                                      (int) (mp->enable_disable));
-  
-  REPLY_MACRO(VL_API_SAMPLE_MACSWAP_ENABLE_DISABLE_REPLY);
+  rv = sample_macswap_enable_disable (sm, mp->sw_if_index, (int) (mp->enable_disable));
+
+  REPLY_MACRO_END (VL_API_SAMPLE_MACSWAP_ENABLE_DISABLE_REPLY);
 }
 
 /* API definitions */

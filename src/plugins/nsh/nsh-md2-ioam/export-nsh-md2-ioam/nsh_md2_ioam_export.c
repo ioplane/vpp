@@ -14,7 +14,7 @@
 #include <ioam/export-common/ioam_export.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
 #include <nsh/nsh.h>
 #include <nsh/nsh-md2-ioam/nsh_md2_ioam.h>
@@ -143,7 +143,7 @@ nsh_md2_ioam_export_init (vlib_main_t * vm)
   clib_error_t *error = 0;
 
   em->set_id = IPFIX_NSH_MD2_IOAM_EXPORT_ID;
-  em->unix_time_0 = (u32) time (0);	/* Store starting time */
+  em->unix_time_0 = time (0); /* Store starting time */
   em->vlib_time_0 = vlib_time_now (vm);
 
   em->my_hbh_slot = ~0;

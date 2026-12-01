@@ -5,14 +5,13 @@
 #include <igmp/igmp.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 #include <vnet/ip/ip_types_api.h>
 #include <igmp/igmp_ssm_range.h>
 
 /* define message IDs */
 #include <igmp/igmp.api_enum.h>
 #include <igmp/igmp.api_types.h>
-#include <vnet/format_fns.h>
 
 #include <vlibapi/api_helper_macros.h>
 
@@ -27,9 +26,9 @@ vl_api_igmp_listen_t_handler (vl_api_igmp_listen_t * mp)
   int ii, rv = 0;
   ip46_address_t gaddr, *saddrs = NULL;
 
-  VALIDATE_SW_IF_INDEX (&mp->group);
+  VALIDATE_SW_IF_INDEX_END (&mp->group);
 
-  if ((vnet_sw_interface_get_flags (vnm, ntohl (mp->group.sw_if_index)) &&
+  if ((vnet_sw_interface_get_flags (vnm, mp->group.sw_if_index) &&
        VNET_SW_INTERFACE_FLAG_ADMIN_UP) == 0)
     {
       // FIXME - don't we clear this state on interface down ...
@@ -48,17 +47,14 @@ vl_api_igmp_listen_t_handler (vl_api_igmp_listen_t * mp)
 		 &mp->group.saddrs[ii], sizeof (ip4_address_t));
   }
 
-  rv = igmp_listen (vm,
-		    (mp->group.filter ?
-		     IGMP_FILTER_MODE_INCLUDE :
-		     IGMP_FILTER_MODE_EXCLUDE),
-		    ntohl (mp->group.sw_if_index), saddrs, &gaddr);
+  rv = igmp_listen (vm, (mp->group.filter ? IGMP_FILTER_MODE_INCLUDE : IGMP_FILTER_MODE_EXCLUDE),
+		    mp->group.sw_if_index, saddrs, &gaddr);
 
   vec_free (saddrs);
 
   BAD_SW_IF_INDEX_LABEL;
 done:;
-  REPLY_MACRO (VL_API_IGMP_LISTEN_REPLY);
+  REPLY_MACRO_END (VL_API_IGMP_LISTEN_REPLY);
 }
 
 static void
@@ -67,15 +63,14 @@ vl_api_igmp_enable_disable_t_handler (vl_api_igmp_enable_disable_t * mp)
   vl_api_igmp_enable_disable_reply_t *rmp;
   int rv = 0;
 
-  VALIDATE_SW_IF_INDEX (mp);
+  VALIDATE_SW_IF_INDEX_END (mp);
 
-  rv = igmp_enable_disable (ntohl (mp->sw_if_index),
-			    mp->enable,
+  rv = igmp_enable_disable (mp->sw_if_index, mp->enable,
 			    (mp->mode ? IGMP_MODE_HOST : IGMP_MODE_ROUTER));
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO (VL_API_IGMP_ENABLE_DISABLE_REPLY);
+  REPLY_MACRO_END (VL_API_IGMP_ENABLE_DISABLE_REPLY);
 }
 
 static void
@@ -85,15 +80,13 @@ vl_api_igmp_proxy_device_add_del_t_handler (vl_api_igmp_proxy_device_add_del_t
   vl_api_igmp_proxy_device_add_del_reply_t *rmp;
   int rv = 0;
 
-  VALIDATE_SW_IF_INDEX (mp);
+  VALIDATE_SW_IF_INDEX_END (mp);
 
-  rv =
-    igmp_proxy_device_add_del (ntohl (mp->vrf_id), ntohl (mp->sw_if_index),
-			       mp->add);
+  rv = igmp_proxy_device_add_del (mp->vrf_id, mp->sw_if_index, mp->add);
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO (VL_API_IGMP_PROXY_DEVICE_ADD_DEL_REPLY);
+  REPLY_MACRO_END (VL_API_IGMP_PROXY_DEVICE_ADD_DEL_REPLY);
 }
 
 static void
@@ -103,15 +96,13 @@ static void
   vl_api_igmp_proxy_device_add_del_interface_reply_t *rmp;
   int rv = 0;
 
-  VALIDATE_SW_IF_INDEX (mp);
+  VALIDATE_SW_IF_INDEX_END (mp);
 
-  rv =
-    igmp_proxy_device_add_del_interface (ntohl (mp->vrf_id),
-					 ntohl (mp->sw_if_index), mp->add);
+  rv = igmp_proxy_device_add_del_interface (mp->vrf_id, mp->sw_if_index, mp->add);
 
   BAD_SW_IF_INDEX_LABEL;
 
-  REPLY_MACRO (VL_API_IGMP_PROXY_DEVICE_ADD_DEL_INTERFACE_REPLY);
+  REPLY_MACRO_END (VL_API_IGMP_PROXY_DEVICE_ADD_DEL_INTERFACE_REPLY);
 }
 
 static void
@@ -124,13 +115,13 @@ send_igmp_details (vl_api_registration_t * rp, igmp_main_t * im,
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
 
-  mp->_vl_msg_id = htons (IGMP_MSG_ID (VL_API_IGMP_DETAILS));
+  mp->_vl_msg_id = IGMP_MSG_ID (VL_API_IGMP_DETAILS);
   mp->context = context;
-  mp->sw_if_index = htonl (config->sw_if_index);
+  mp->sw_if_index = config->sw_if_index;
   clib_memcpy (&mp->saddr, &src->key->ip4, sizeof (src->key->ip4));
   clib_memcpy (&mp->gaddr, &group->key->ip4, sizeof (group->key->ip4));
 
-  vl_api_send_msg (rp, (u8 *) mp);
+  vl_api_send_msg_end (rp, mp);
 }
 
 static void
@@ -162,7 +153,7 @@ vl_api_igmp_dump_t_handler (vl_api_igmp_dump_t * mp)
   if (rp == 0)
     return;
 
-  sw_if_index = ntohl (mp->sw_if_index);
+  sw_if_index = mp->sw_if_index;
   if (~0 == sw_if_index)
     {
       pool_foreach (config, im->configs)
@@ -187,11 +178,11 @@ vl_api_igmp_clear_interface_t_handler (vl_api_igmp_clear_interface_t * mp)
   igmp_config_t *config;
   int rv = 0;
 
-  config = igmp_config_lookup (ntohl (mp->sw_if_index));
+  config = igmp_config_lookup (mp->sw_if_index);
   if (config)
     igmp_clear_config (config);
 
-  REPLY_MACRO (VL_API_IGMP_CLEAR_INTERFACE_REPLY);
+  REPLY_MACRO_END (VL_API_IGMP_CLEAR_INTERFACE_REPLY);
 }
 
 static vl_api_group_prefix_type_t
@@ -200,9 +191,9 @@ igmp_group_type_int_to_api (igmp_group_prefix_type_t t)
   switch (t)
     {
     case IGMP_GROUP_PREFIX_TYPE_ASM:
-      return (htonl (ASM));
+      return (ASM);
     case IGMP_GROUP_PREFIX_TYPE_SSM:
-      return (htonl (SSM));
+      return (SSM);
     }
 
   return (SSM);
@@ -211,7 +202,7 @@ igmp_group_type_int_to_api (igmp_group_prefix_type_t t)
 static igmp_group_prefix_type_t
 igmp_group_type_api_to_int (vl_api_group_prefix_type_t t)
 {
-  switch (htonl (t))
+  switch (t)
     {
     case ASM:
       return (IGMP_GROUP_PREFIX_TYPE_ASM);
@@ -232,7 +223,7 @@ vl_api_igmp_group_prefix_set_t_handler (vl_api_igmp_group_prefix_set_t * mp)
   ip_prefix_decode (&mp->gp.prefix, &pfx);
   igmp_group_prefix_set (&pfx, igmp_group_type_api_to_int (mp->gp.type));
 
-  REPLY_MACRO (VL_API_IGMP_GROUP_PREFIX_SET_REPLY);
+  REPLY_MACRO_END (VL_API_IGMP_GROUP_PREFIX_SET_REPLY);
 }
 
 typedef struct igmp_ssm_range_walk_ctx_t_
@@ -251,12 +242,12 @@ igmp_ssm_range_walk_dump (const fib_prefix_t * pfx,
   mp = vl_msg_api_alloc (sizeof (*mp));
   clib_memset (mp, 0, sizeof (*mp));
 
-  mp->_vl_msg_id = htons (IGMP_MSG_ID (VL_API_IGMP_DETAILS));
+  mp->_vl_msg_id = IGMP_MSG_ID (VL_API_IGMP_DETAILS);
   mp->context = ctx->context;
   mp->gp.type = igmp_group_type_int_to_api (type);
   ip_prefix_encode (pfx, &mp->gp.prefix);
 
-  vl_api_send_msg (ctx->rp, (u8 *) mp);
+  vl_api_send_msg_end (ctx->rp, mp);
 
   return (WALK_CONTINUE);
 }
@@ -325,7 +316,7 @@ vl_api_want_igmp_events_t_handler (vl_api_want_igmp_events_t * mp)
   rv = VNET_API_ERROR_INVALID_REGISTRATION;
 
 done:
-  REPLY_MACRO (VL_API_WANT_IGMP_EVENTS_REPLY);
+  REPLY_MACRO_END (VL_API_WANT_IGMP_EVENTS_REPLY);
 }
 
 static clib_error_t *

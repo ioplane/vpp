@@ -23,10 +23,8 @@ typedef struct session_tx_context_
 {
   CLIB_CACHE_LINE_ALIGN_MARK (cacheline0);
   session_t *s;
-  const transport_proto_vft_t *transport_vft;
-  transport_connection_t *tc;
+  transport_connection_t *tc; /**< peek and dgram transports only */
   transport_send_params_t sp;
-  u32 max_dequeue;
   u32 left_to_snd;
   u32 max_len_to_snd;
   u16 deq_per_first_buf;
@@ -34,12 +32,14 @@ typedef struct session_tx_context_
   u16 n_segs_per_evt;
   u16 n_bufs_needed;
   u8 n_bufs_per_seg;
-    CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
-  session_dgram_hdr_t hdr;
-
-  /** Vector of tx buffer free lists */
-  u32 *tx_buffers;
+  u16 dgram_len;    /**< dgram bursts, length of the dgrams after the first */
+  u32 dgram_offset; /**< dgram bursts, tx fifo offset of the current dgram */
+  CLIB_CACHE_LINE_ALIGN_MARK (cacheline1);
+  session_dgram_hdr_t hdr; /**< dgram bursts, header of the current dgram */
   vlib_buffer_t **transport_pending_bufs;
+
+  /** Vector of tx buffer free lists, for bursts of chained segments */
+  u32 *tx_buffers;
 } session_tx_context_t;
 
 typedef struct session_evt_elt
@@ -175,14 +175,6 @@ typedef struct session_worker_
 #endif
 } session_worker_t;
 
-typedef int (session_fifo_rx_fn) (session_worker_t * wrk,
-				  vlib_node_runtime_t * node,
-				  session_evt_elt_t * e, int *n_tx_packets);
-
-extern session_fifo_rx_fn session_tx_fifo_peek_and_snd;
-extern session_fifo_rx_fn session_tx_fifo_dequeue_and_snd;
-extern session_fifo_rx_fn session_tx_fifo_dequeue_internal;
-
 u8 session_node_lookup_fifo_event (svm_fifo_t * f, session_event_t * e);
 
 typedef void (*nat44_original_dst_lookup_fn) (
@@ -213,13 +205,8 @@ typedef struct session_main_
   /** Worker contexts */
   session_worker_t *wrk;
 
-  /** Per transport rx function that can either dequeue or peek */
-  session_fifo_rx_fn **session_tx_fns;
-
-  /** Per session type output nodes. Could optimize to group nodes by
-   * fib but lookup would then require session type parsing in session node.
-   * Trade memory for speed, for now */
-  u32 *session_type_to_next;
+  /** Per session type transport tx type */
+  transport_tx_fn_type_t *session_type_to_tx_type;
 
   /** Thread used for allocating active open connections, i.e., half-opens
    * for transports like tcp, and sessions that will be migrated for cl
@@ -305,6 +292,9 @@ typedef struct session_main_
   u16 msg_id_base;
 
   session_stats_segs_indicies_t stats_seg_idx;
+
+  /** Maximum events dispatched in one application worker flush. */
+  u32 max_app_events;
 } session_main_t;
 
 __clib_export extern session_main_t session_main;
@@ -882,7 +872,10 @@ always_inline void
 transport_rx_fifo_req_deq_ntf (transport_connection_t *tc)
 {
   session_t *s = session_get (tc->s_index, tc->thread_index);
-  svm_fifo_add_want_deq_ntf (s->rx_fifo, SVM_FIFO_WANT_DEQ_NOTIF);
+
+  /* Avoid an atomic write to the shared fifo header if already requested */
+  if (!(svm_fifo_get_want_deq_ntf (s->rx_fifo) & SVM_FIFO_WANT_DEQ_NOTIF))
+    svm_fifo_add_want_deq_ntf (s->rx_fifo, SVM_FIFO_WANT_DEQ_NOTIF);
 }
 
 always_inline clib_time_type_t
@@ -918,11 +911,12 @@ transport_cl_thread (void)
   return session_main.transport_cl_thread;
 }
 
+/* Connects run on the first worker, or on main if there are no workers.
+ * Other threads use vnet_connect2 */
 always_inline u32
 session_vlib_thread_is_cl_thread (void)
 {
-  return (vlib_get_thread_index () == transport_cl_thread () ||
-	  vlib_thread_is_main_w_barrier ());
+  return vlib_get_thread_index () == transport_cl_thread ();
 }
 
 /*
@@ -1017,6 +1011,63 @@ session_add_pending_tx_buffer (clib_thread_index_t thread_index, u32 bi,
   if (PREDICT_FALSE (wrk->state == SESSION_WRK_INTERRUPT))
     vlib_node_set_interrupt_pending (wrk->vm, session_queue_node.index);
 }
+
+/** Burst of segments built from a session's tx fifo for transport custom tx */
+typedef struct session_tx_burst_
+{
+  vlib_buffer_t **bufs; /**< segment head buffers, for transport headers */
+  u32 n_bytes;		/**< payload bytes, set by stream transports */
+  u32 max_dequeue;	/**< dgram bursts, bytes that were ready */
+  u32 next_node;	/**< set by transports, session queue node next */
+  u16 n_segs;		/**< segments in the burst */
+} session_tx_burst_t;
+
+/**
+ * Bytes in the tx fifo of the session custom tx is called for. Apps only add
+ * data, so transports read it once they know they can send, and the session
+ * layer reads it again to reschedule.
+ *
+ * @param sp	send params custom tx was called with
+ */
+always_inline u32
+session_tx_max_dequeue (transport_send_params_t *sp)
+{
+  session_worker_t *wrk;
+
+  wrk = (session_worker_t *) ((u8 *) sp - STRUCT_OFFSET_OF (session_worker_t, ctx.sp));
+  return svm_fifo_max_dequeue_cons (wrk->ctx.s->tx_fifo);
+}
+
+/**
+ * Build a burst of n_bytes from the tx fifo of the session custom tx is
+ * called for, in segments of snd_mss bytes, and queue it for output to
+ * next_node
+ *
+ * Transports size the burst within what is ready after tx_offset, set the
+ * send params passed to custom tx, and push their headers onto the burst's
+ * buffers. The data is read from tx_offset, which is advanced.
+ *
+ * @param sp	send params custom tx was called with, they locate the
+ *		session worker and its tx context
+ * @return segments built, -1 if out of buffers
+ */
+int session_tx_burst_stream (transport_send_params_t *sp, session_tx_burst_t *b);
+
+/**
+ * Build a burst from the dgrams in the tx fifo, in up to max_burst_size
+ * segments of at most snd_mss bytes, and queue it for output to next_node.
+ * Sets n_bytes, max_dequeue and bytes_dequeued.
+ *
+ * @param sp	send params custom tx was called with, as for
+ *		session_tx_burst_stream
+ * @return segments built, 0 if no dgram is ready, -1 if out of buffers
+ */
+int session_tx_burst_dgram (transport_send_params_t *sp, session_tx_burst_t *b);
+
+/** Send for the tx event in elt, of the session in wrk's tx context, as the
+ * session queue node does. For tests. */
+__clib_export void session_tx_event_dispatch (session_worker_t *wrk, vlib_node_runtime_t *node,
+					      session_evt_elt_t *elt, int *n_tx_packets);
 
 always_inline void
 session_wrk_update_time (session_worker_t *wrk, f64 now)

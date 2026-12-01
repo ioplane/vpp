@@ -1,4 +1,4 @@
-# Copyright (c) 2018 Cisco and/or its affiliates.
+# Copyright (c) 2018-2026 Cisco and/or its affiliates.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at:
@@ -37,8 +37,6 @@ install(
 ##############################################################################
 # vpp binary
 ##############################################################################
-option(VPP_API_TEST_BUILTIN "Use builtin VPP API test." ON)
-
 configure_file(
   ${CMAKE_SOURCE_DIR}/vpp/vnet/config.h.in
   ${CMAKE_CURRENT_BINARY_DIR}/vnet/config.h
@@ -68,31 +66,29 @@ foreach(file ${VPP_API_FILES})
   )
 endforeach()
 
+set(VPP_API_DESC_SOURCES)
+foreach(file ${VPP_API_FILES})
+  list(APPEND VPP_API_DESC_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/${file}_desc.c)
+endforeach()
+
 set(VPP_SOURCES
+  ${VPP_API_DESC_SOURCES}
   vnet/main.c
   app/vpe_cli.c
   app/version.c
   api/api.c
-  api/json_format.c
+  api/binary_api.c
   api/types.c
 )
-
-if(VPP_API_TEST_BUILTIN)
-  list(APPEND VPP_SOURCES
-    api/api_format.c
-    api/api_main.c
-    api/plugin.c
-    api/types.c
-  )
-  add_definitions(-DVPP_API_TEST_BUILTIN=1)
-endif()
 
 add_vpp_executable(vpp
   ENABLE_EXPORTS
   SOURCES ${VPP_SOURCES}
-  LINK_LIBRARIES svm vlibapi vlib vppinfra vlibmemory vnet Threads::Threads ${CMAKE_DL_LIBS} ${EPOLL_LIB}
+  LINK_LIBRARIES svm vlibapi vlib vppinfra vnet Threads::Threads ${CMAKE_DL_LIBS} ${EPOLL_LIB}
   DEPENDS vpp_version_h api_headers
 )
+# the API descriptors have a relative relocation for each pointer
+target_link_options(vpp PRIVATE ${VPP_LINK_PACK_RELR})
 
 ##############################################################################
 # vppctl binary
@@ -100,15 +96,6 @@ add_vpp_executable(vpp
 add_vpp_tool(vppctl
   SOURCES app/vppctl.c
   LINK_LIBRARIES vppinfra ${EPOLL_LIB}
-)
-
-##############################################################################
-# vpp_get_metrics binary
-##############################################################################
-add_vpp_tool(vpp_get_metrics
-  SOURCES api/vpp_get_metrics.c
-  LINK_LIBRARIES vppinfra svm svmdb
-  DEPENDS api_headers
 )
 
 ##############################################################################
@@ -122,14 +109,14 @@ add_vpp_tool(vpp_get_stats
 
 add_vpp_tool(vpp_prometheus_export
   SOURCES app/vpp_prometheus_export.c app/dump_metrics.c
-  LINK_LIBRARIES vppapiclient vppinfra svm vlibmemoryclient ${EPOLL_LIB}
+  LINK_LIBRARIES vppapiclient vppinfra svm vlibapi ${EPOLL_LIB}
   DEPENDS api_headers
 )
 
 if(OPENSSL_FOUND)
   add_vpp_tool(vpp_prometheus_push
      SOURCES app/vpp_prometheus_push.c app/dump_metrics.c
-     LINK_LIBRARIES vppapiclient vppinfra svm vlibmemoryclient ssl crypto ${EPOLL_LIB}
+     LINK_LIBRARIES vppapiclient vppinfra svm vlibapi ssl crypto ${EPOLL_LIB}
      DEPENDS api_headers
   )
 else()
@@ -138,24 +125,13 @@ endif()
 
 add_vpp_test(test_dump_metrics
    SOURCES app/dump_metrics_test.c app/dump_metrics.c
-   LINK_LIBRARIES vppapiclient vppinfra vlib svm vlibmemoryclient ${EPOLL_LIB}
+   LINK_LIBRARIES vppapiclient vppinfra vlib svm vlibapi ${EPOLL_LIB}
    DEPENDS api_headers
 )
 
 install(FILES conf/startup.conf DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/vpp COMPONENT vpp)
 install(FILES conf/80-vpp.conf DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/sysctl.d COMPONENT vpp)
 
-
-##############################################################################
-# VAT2 plugins
-##############################################################################
-add_vpp_test_library(vpp
-  ${VPP_API_FILES}
-)
-
-add_vat_test_library(vpp
-  api/api_test.c
-)
 
 ##############################################################################
 # minimal interactive startup.conf  - only if not present

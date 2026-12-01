@@ -16,22 +16,12 @@
 #include <nsh/nsh-md2-ioam/nsh_md2_ioam.h>
 
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
+#include <vlib/api/api.h>
 
 /* define message structures */
 #define vl_typedefs
 #include <nsh/nsh.api.h>
 #undef vl_typedefs
-
-/* define generated endian-swappers */
-#define vl_endianfun
-#include <nsh/nsh.api.h>
-#undef vl_endianfun
-
-/* instantiate all the print functions we know about */
-#define vl_printfun
-#include <nsh/nsh.api.h>
-#undef vl_printfun
 
 u8 *nsh_trace_main = NULL;
 static clib_error_t *

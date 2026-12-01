@@ -212,6 +212,27 @@ runtime-dir <dir>
 
      runtime-dir /tmp/vpp
 
+config-dir <dir>
+^^^^^^^^^^^^^^^^
+
+     Set the configuration directory, which is the default location for
+     configuration files that are not part of the startup configuration, like
+     the host key of the ssh plugin. Default is based on User ID used to
+     start VPP. Typically it is *'root'*, which defaults to *'/etc/vpp/'*.
+     Otherwise, defaults to *'$XDG_CONFIG_HOME/vpp/'*, or *'~/.config/vpp/'*
+     when *XDG_CONFIG_HOME* is not set. VPP does not create the directory.
+
+.. code-block:: console
+
+     config-dir /home/user/vpp
+
+use-current-dir
+^^^^^^^^^^^^^^^
+
+     Use the current directory as the runtime directory and as the
+     configuration directory. A *config-dir* which is set explicitly is
+     not changed.
+
 poll-sleep-usec <n>
 ^^^^^^^^^^^^^^^^^^^
 
@@ -1224,6 +1245,20 @@ Set the default logging level of the syslog target.  Defaults to warning.
 .. code-block:: console
 
    default-syslog-log-level warning
+
+timestamp none | local | utc | delta | uptime
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Prefix log messages printed on stderr (interactive or ``nosyslog`` mode)
+and entries shown by ``show logging`` with a timestamp. ``local`` and ``utc`` print wall-clock time, ``delta`` the
+time since the previous message, and ``uptime`` the time
+since VPP main thread start. Defaults to ``uptime``; ``none`` disables it. Can be changed at runtime
+with ``set logging timestamp``; ``show logging time-format <fmt>``
+overrides it for a single invocation.
+
+.. code-block:: console
+
+   timestamp uptime
 
 mactime Section
 ---------------

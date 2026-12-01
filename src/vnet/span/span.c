@@ -10,6 +10,7 @@
 #include <vnet/l2/l2_output.h>
 
 #include <vnet/span/span.h>
+#include <vnet/interface/cli_types.h>
 
 span_main_t span_main;
 
@@ -38,6 +39,28 @@ span_dst_set (span_mirror_t * sm, u32 dst_sw_if_index, int enable)
   return last;
 }
 
+/*
+ * Does dst_sw_if_index exist, and does its hardware interface have an
+ * interface output node? The mirrored frames go to that node; without one,
+ * they would go to node 0, null-node, and crash VPP. Whether the node can
+ * send an Ethernet frame is not checked, as the hardware interface doesn't
+ * tell: L2 tunnels such as L2-only MPLS tunnels and L2TPv3 sessions are not
+ * Ethernet class, and neither is a memif in IP mode or a tun. Such an
+ * interface sends the copies out like any other packet: a useless SPAN, but
+ * not a crash.
+ */
+static int
+span_dst_has_output_node (vnet_main_t *vnm, u32 dst_sw_if_index)
+{
+  vnet_hw_interface_t *hi;
+
+  if (!vnet_sw_interface_is_valid (vnm, dst_sw_if_index))
+    return 0;
+
+  hi = vnet_get_sup_hw_interface (vnm, dst_sw_if_index);
+  return hi->output_node_index != 0;
+}
+
 int
 span_add_delete_entry (vlib_main_t * vm,
 		       u32 src_sw_if_index, u32 dst_sw_if_index, u8 state,
@@ -51,6 +74,14 @@ span_add_delete_entry (vlib_main_t * vm,
   if ((src_sw_if_index == ~0) || (dst_sw_if_index == ~0 && state > 0)
       || (src_sw_if_index == dst_sw_if_index))
     return VNET_API_ERROR_INVALID_INTERFACE;
+
+  /*
+   * The mirrored frames, Ethernet header included, go to the destination's
+   * interface output node. L3-only interfaces, such as L3 GRE, IPIP or L3
+   * MPLS tunnels, have none.
+   */
+  if (state > 0 && !span_dst_has_output_node (sm->vnet_main, dst_sw_if_index))
+    return VNET_API_ERROR_INVALID_SW_IF_INDEX_2;
 
   vec_validate_aligned (sm->interfaces, src_sw_if_index,
 			CLIB_CACHE_LINE_BYTES);
@@ -100,72 +131,51 @@ span_add_delete_entry (vlib_main_t * vm,
   return 0;
 }
 
-static uword
-unformat_span_state (unformat_input_t * input, va_list * args)
-{
-  span_state_t *state = va_arg (*args, span_state_t *);
-  if (unformat (input, "disable"))
-    *state = SPAN_DISABLE;
-  else if (unformat (input, "rx"))
-    *state = SPAN_RX;
-  else if (unformat (input, "tx"))
-    *state = SPAN_TX;
-  else if (unformat (input, "both"))
-    *state = SPAN_BOTH;
-  else
-    return 0;
-  return 1;
-}
-
 static clib_error_t *
-set_interface_span_command_fn (vlib_main_t * vm,
-			       unformat_input_t * input,
-			       vlib_cli_command_t * cmd)
+set_interface_span_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   span_main_t *sm = &span_main;
-  u32 src_sw_if_index = ~0;
-  u32 dst_sw_if_index = ~0;
-  span_feat_t sf = SPAN_FEAT_DEVICE;
+  u32 src_sw_if_index = cli_index (ctx, "interface");
+  u32 dst_sw_if_index = cli_index (ctx, "destination");
+  span_feat_t sf = cli_flag (ctx, "l2") ? SPAN_FEAT_L2 : SPAN_FEAT_DEVICE;
   span_state_t state = SPAN_BOTH;
-  int state_set = 0;
 
-  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (input, "%U", unformat_vnet_sw_interface,
-		    sm->vnet_main, &src_sw_if_index))
-	;
-      else if (unformat (input, "destination %U", unformat_vnet_sw_interface,
-			 sm->vnet_main, &dst_sw_if_index))
-	;
-      else if (unformat (input, "%U", unformat_span_state, &state))
-	{
-	  if (state_set)
-	    return clib_error_return (0, "Multiple mirror states in input");
-	  state_set = 1;
-	}
-      else if (unformat (input, "l2"))
-	sf = SPAN_FEAT_L2;
-      else
-	return clib_error_return (0, "Invalid input");
-    }
+  if (cli_flag (ctx, "disable"))
+    state = SPAN_DISABLE;
+  else if (cli_flag (ctx, "rx"))
+    state = SPAN_RX;
+  else if (cli_flag (ctx, "tx"))
+    state = SPAN_TX;
 
   int rv =
     span_add_delete_entry (vm, src_sw_if_index, dst_sw_if_index, state, sf);
   if (rv == VNET_API_ERROR_INVALID_INTERFACE)
     return clib_error_return (0, "Invalid interface");
+  if (rv == VNET_API_ERROR_INVALID_SW_IF_INDEX_2)
+    return clib_error_return (0,
+			      "%U can't be a SPAN destination: it has no "
+			      "output node for the mirrored frames",
+			      format_vnet_sw_if_index_name, sm->vnet_main, dst_sw_if_index);
   return 0;
 }
 
 VLIB_CLI_COMMAND (set_interface_span_command, static) = {
   .path = "set interface span",
-  .short_help = "set interface span <if-name> [l2] {disable | destination <if-name> [both|rx|tx]}",
-  .function = set_interface_span_command_fn,
+  .short_help = "Mirror the traffic of an interface to another interface",
+  .args = CLI_ARGS (
+    CLI_VALUE ("interface", cli_type_sw_interface, .help = "interface which is mirrored"),
+    CLI_OPT_KEYWORD ("destination", cli_type_sw_interface,
+		     .help = "interface which gets the mirrored traffic"),
+    CLI_FLAG ("l2", .help = "mirror at the L2 layer"),
+    CLI_FLAG ("both", .excludes = "rx,tx,disable", .help = "received and sent traffic, default"),
+    CLI_FLAG ("rx", .excludes = "tx,disable", .help = "received traffic"),
+    CLI_FLAG ("tx", .excludes = "disable", .help = "sent traffic"),
+    CLI_FLAG ("disable", .help = "stop mirroring")),
+  .handler = set_interface_span_command_fn,
 };
 
 static clib_error_t *
-show_interfaces_span_command_fn (vlib_main_t * vm,
-				 unformat_input_t * input,
-				 vlib_cli_command_t * cmd)
+show_interfaces_span_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   span_main_t *sm = &span_main;
   span_interface_t *si;
@@ -225,6 +235,6 @@ show_interfaces_span_command_fn (vlib_main_t * vm,
 
 VLIB_CLI_COMMAND (show_interfaces_span_command, static) = {
   .path = "show interface span",
-  .short_help = "Shows SPAN mirror table",
-  .function = show_interfaces_span_command_fn,
+  .short_help = "Show the SPAN mirror table",
+  .handler = show_interfaces_span_command_fn,
 };

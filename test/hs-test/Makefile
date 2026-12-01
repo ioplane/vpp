@@ -41,6 +41,15 @@ ifeq ($(PARALLEL),)
 PARALLEL=1
 endif
 
+# The parallel allocator assumes the default container CPU counts.
+ifneq ($(filter test test-debug test-cov,$(MAKECMDGOALS)),)
+ifneq ($(PARALLEL),1)
+ifneq ($(CPUS) $(VPP_CPUS),1 1)
+$(error Non-default CPUS or VPP_CPUS requires PARALLEL=1)
+endif
+endif
+endif
+
 ifeq ($(REPEAT),)
 REPEAT=0
 endif
@@ -174,8 +183,9 @@ HST_TMP_DIR:=/tmp/hst
 DOCKER_CAPABILITIES:=--privileged
 DOCKER_DEVICES:=--device /dev/vhost-net:/dev/vhost-net --device /dev/net/tun:/dev/net/tun
 # Keep the Go build cache outside the workspace and reuse it across test runs.
+GO_BUILD_CACHE_VOLUME := hs-test-go-build-cache
 DOCKER_VOLUMES:=-v $(WS_ROOT):$(WS_ROOT) -v /var/run/docker.sock:/var/run/docker.sock -v $(HST_TMP_DIR):$(HST_TMP_DIR) \
-	-v /etc/localtime:/etc/localtime:ro $(CORE_VOLUME) -v hs-test-go-build-cache:/root/.cache/go-build
+	-v /etc/localtime:/etc/localtime:ro $(CORE_VOLUME) -v $(GO_BUILD_CACHE_VOLUME):/root/.cache/go-build
 DOCKER_PROXY:=-e HTTP_PROXY=$(HTTP_PROXY) -e HTTPS_PROXY=$(HTTPS_PROXY) -e NO_PROXY=$(NO_PROXY)
 DOCKER_COMMON_ARGS:=$(DOCKER_TTY) --rm $(DOCKER_CAPABILITIES) $(DOCKER_DEVICES) $(DOCKER_PROXY) \
 		-e GITHUB_REPO_URL=$(GITHUB_REPO_URL) $(DOCKER_VOLUMES) --name $(GINKGO_CONTAINER) \
@@ -213,7 +223,7 @@ help:
 	@echo
 	@echo "'make test' specific arguments:"
 	@echo " CPU0=[true|false]        - use cpu0"
-	@echo " CPUS=[n]                 - number of cpus to allocate to each non-VPP container (default = 1)"
+	@echo " CPUS=[n]                 - CPUs per non-VPP container (default = 1, other values require PARALLEL=1)"
 	@echo " DEBUG=[true|false]       - attach VPP to GDB"
 	@echo " DRYRUN=[true|false]      - set up containers but don't run tests"
 	@echo " GINKGO_TIMEOUT=[Ns/m/h]  - Ginkgo timeout override (3h by default)"
@@ -232,13 +242,14 @@ help:
 	@echo " TEST=[name1,name2...]    - specific test(s) to run"
 	@echo " TIMEOUT=[minutes]        - test timeout override (5 minutes by default)"
 	@echo " V or VERBOSE=[0|1|2]     - verbose output"
-	@echo " VPP_CPUS=[n]             - number of cpus to allocate to each VPP container (default = 1)"
+	@echo " VPP_CPUS=[n]             - CPUs per VPP container (default = 1, other values require PARALLEL=1)"
 	@echo " VPPSRC=[path-to-vpp-src] - path to vpp source files (for gdb)"
 
 .PHONY: list-tests
 list-tests:
-	@go run github.com/onsi/ginkgo/v2/ginkgo --dry-run -v --no-color --seed=2 | head -n -1 | grep 'test.go' | \
-		sed 's/^/* /; s/\(Suite\) /\1\//g'
+	@out=$$(go run github.com/onsi/ginkgo/v2/ginkgo --dry-run -v --no-color --seed=2) || \
+		{ rv=$$?; printf '%s\n' "$$out" >&2; exit $$rv; }; \
+	printf '%s\n' "$$out" | head -n -1 | grep 'test.go' | sed 's/^/* /; s/\(Suite\) /\1\//g'
 
 .PHONY: .set-core-pattern
 .set-core-pattern:
@@ -325,11 +336,11 @@ build-debug: .deps.ok build-vpp-debug
 install-deps:
 	@rm -f .deps.ok
 	@if [ -d "/usr/local/go" ]; then \
-        echo "Go is already installed. You may have to update it manually if version < 1.27.3"; \
+        echo "Go is already installed. You may have to update it manually if version < 1.27.4"; \
 		go version; \
     else \
-        echo "Installing Go 1.27.3"; \
-		wget -t 2 https://go.dev/dl/go1.27.3.linux-$(ARCH).tar.gz -O /tmp/go1.27.3.linux-$(ARCH).tar.gz && sudo tar -C /usr/local -xzf /tmp/go1.27.3.linux-$(ARCH).tar.gz; \
+        echo "Installing Go 1.27.4"; \
+		wget -t 2 https://go.dev/dl/go1.27.4.linux-$(ARCH).tar.gz -O /tmp/go1.27.4.linux-$(ARCH).tar.gz && sudo tar -C /usr/local -xzf /tmp/go1.27.4.linux-$(ARCH).tar.gz; \
 		sudo ln -s /usr/local/go/bin/go /usr/bin/go ; \
 	fi
 	@if ! command -v docker >/dev/null 2>&1; then \
@@ -445,7 +456,8 @@ clear-hst-registry:
 
 # Full hst cleanup. Run only when no other hst instance is running.
 # It removes all containers labelled by hs-test, all images, the local registry
-# and its contents, the hst_builder, and the default builder cache.
+# and its contents, the hst_builder, the default builder cache, and the Go build
+# cache volume.
 .PHONY: clean-hst-docker-state
 clean-hst-docker-state:
 	@echo "Removing all hs-test containers and their anonymous volumes:"
@@ -469,3 +481,6 @@ clean-hst-docker-state:
 	fi
 	@docker buildx prune --builder default --all --force
 	@docker volume prune --force
+	@if docker volume inspect "$(GO_BUILD_CACHE_VOLUME)" >/dev/null 2>&1; then \
+		docker volume rm "$(GO_BUILD_CACHE_VOLUME)"; \
+	fi

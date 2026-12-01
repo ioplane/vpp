@@ -155,44 +155,18 @@ vnet_dev_bus_pci_close (vlib_main_t *vm, vnet_dev_t *dev)
 }
 
 static vnet_dev_rv_t
-vnet_dev_bus_pci_dma_mem_alloc (vlib_main_t *vm, vnet_dev_t *dev, u32 size,
-				u32 align, void **pp)
+vnet_dev_bus_pci_dma_mem_map (vlib_main_t *vm, vnet_dev_t *dev, void *p)
 {
   clib_error_t *err;
-  void *p;
-
-  align = align ? align : CLIB_CACHE_LINE_BYTES;
-  size = round_pow2 (size, align);
-
-  p = vlib_physmem_alloc_aligned_on_numa (vm, size, align, dev->numa_node);
-
-  if (p == 0)
-    {
-      err = vlib_physmem_last_error (vm);
-      log_err (dev, "dev_dma_mem_alloc: physmem_alloc_aligned error %U",
-	       format_clib_error, err);
-      clib_error_free (err);
-      return VNET_DEV_ERR_DMA_MEM_ALLOC_FAIL;
-    }
 
   if ((err = vlib_pci_map_dma (vm, vnet_dev_get_pci_handle (dev), p)))
     {
-      log_err (dev, "dev_dma_mem_alloc: pci_map_dma: %U", format_clib_error,
-	       err);
+      log_err (dev, "dma_mem_map: pci_map_dma: %U", format_clib_error, err);
       clib_error_free (err);
       return VNET_DEV_ERR_DMA_MEM_ALLOC_FAIL;
     }
 
-  clib_memset (p, 0, size);
-  pp[0] = p;
   return VNET_DEV_OK;
-}
-
-static void
-vnet_dev_bus_pci_dma_mem_free (vlib_main_t *vm, vnet_dev_t *dev, void *p)
-{
-  if (p)
-    vlib_physmem_free (vm, p);
 }
 
 vnet_dev_rv_t
@@ -322,6 +296,7 @@ vnet_dev_pci_intx_add_handler (vlib_main_t *vm, vnet_dev_t *dev,
       return VNET_DEV_ERR_BUS;
     }
 
+  vnet_dev_get_bus_pci_device_data (dev)->intx_handler = fn;
   return VNET_DEV_OK;
 }
 
@@ -680,8 +655,8 @@ format_dev_pci_vendor_name_from_ids (u8 *s, va_list *args)
   return s;
 }
 
-static u8 *
-format_dev_pci_device_info (u8 *s, va_list *args)
+static void
+styled_format_dev_pci_device_info (styled_text_t *st, va_list *args)
 {
   vnet_dev_format_args_t __clib_unused *a =
     va_arg (*args, vnet_dev_format_args_t *);
@@ -691,23 +666,22 @@ format_dev_pci_device_info (u8 *s, va_list *args)
   vlib_pci_config_t cfg = {};
   clib_error_t *err;
 
-  s = format (s, "PCIe address is %U", format_vlib_pci_addr, &pdd->addr);
+  styled_text_add_marked (st, ST_R_VALUE, "PCIe address is %{%U%}", format_vlib_pci_addr,
+			  &pdd->addr);
 
   if (pdd->is_passive)
-    return s;
+    return;
 
   err = vlib_pci_read_write_config (vm, pdd->handle, VLIB_READ, 0, &cfg,
 				    sizeof (cfg));
   if (!err)
     {
-      s = format (s, ", port is %U, speed is %U (max %U)",
-		  format_vlib_pci_link_port, &cfg, format_vlib_pci_link_speed,
-		  &cfg, format_vlib_pci_link_speed_cap, &cfg);
+      styled_text_add_marked (st, ST_R_VALUE, ", port is %{%U%}, speed is %{%U%} (max %U)",
+			      format_vlib_pci_link_port, &cfg, format_vlib_pci_link_speed, &cfg,
+			      format_vlib_pci_link_speed_cap, &cfg);
     }
   else
     clib_error_free (err);
-
-  return s;
 }
 
 static u8 *
@@ -726,9 +700,8 @@ VNET_DEV_REGISTER_BUS (pci) = {
     .device_close = vnet_dev_bus_pci_close,
     .get_device_info = vnet_dev_bus_pci_get_device_info,
     .free_device_info = vnet_dev_bus_pci_free_device_info,
-    .dma_mem_alloc_fn = vnet_dev_bus_pci_dma_mem_alloc,
-    .dma_mem_free_fn = vnet_dev_bus_pci_dma_mem_free,
-    .format_device_info = format_dev_pci_device_info,
+    .dma_mem_map_fn = vnet_dev_bus_pci_dma_mem_map,
+    .styled_format_device_info = styled_format_dev_pci_device_info,
     .format_device_addr = format_dev_pci_device_addr,
   },
 };

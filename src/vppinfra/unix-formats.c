@@ -155,7 +155,7 @@ u8 * format_network_protocol (u8 * s, va_list * args)
   if (p)
     return format (s, "%s", p->p_name);
   else
-    return format (s, "%d", protocol);
+    return format (s, "%wd", protocol);
 #else
   return format (s, "%d/%d", family, protocol);
 #endif
@@ -163,8 +163,8 @@ u8 * format_network_protocol (u8 * s, va_list * args)
 
 u8 * format_network_port (u8 * s, va_list * args)
 {
-  uword proto = va_arg (*args, uword);
-  uword port = va_arg (*args, uword);
+  int proto = va_arg (*args, int);
+  int port = va_arg (*args, int);
 
 #ifndef __KERNEL__
   struct servent * p = getservbyport (port, proto == IPPROTO_UDP ? "udp" : "tcp");
@@ -182,7 +182,7 @@ u8 * format_network_port (u8 * s, va_list * args)
    Assumes network byte order. */
 u8 * format_network_address (u8 * s, va_list * args)
 {
-  uword family = va_arg (*args, uword);
+  int family = va_arg (*args, int);
   u8 * addr    = va_arg (*args, u8 *);
 
   switch (family)
@@ -389,7 +389,7 @@ u8 * format_signal (u8 * s, va_list * args)
 #endif
 #undef _
     default:
-      return format (s, "unknown %d", signum);
+      return format (s, "unknown %wd", signum);
     }
 
   vec_add (s, t, strlen (t));

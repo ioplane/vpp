@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2015 Cisco and/or its affiliates.
+ * Copyright (c) 2015-2026 Cisco and/or its affiliates.
  */
 
 #define _GNU_SOURCE
@@ -217,6 +217,7 @@ vlib_thread_init (vlib_main_t * vm)
   u32 first_index = 1;
   u32 i;
   uword *avail_cpu;
+  clib_error_t *error;
   uword n_cpus;
   u32 stats_num_worker_threads_dir_index;
 
@@ -240,14 +241,19 @@ vlib_thread_init (vlib_main_t * vm)
   /* skip cores */
   n_cpus = clib_bitmap_count_set_bits (avail_cpu);
   if (tm->skip_cores >= n_cpus)
-    return clib_error_return (
-      0, "skip-core value greater or equal to available cpus");
+    {
+      error = clib_error_return (0, "skip-core value greater or equal to available cpus");
+      goto error;
+    }
 
   for (i = 0; i < tm->skip_cores; i++)
     {
       uword c = clib_bitmap_first_set (avail_cpu);
       if (c == ~0)
-	return clib_error_return (0, "no available cpus to skip");
+	{
+	  error = clib_error_return (0, "no available cpus to skip");
+	  goto error;
+	}
 
       avail_cpu = clib_bitmap_set (avail_cpu, c, 0);
     }
@@ -262,17 +268,17 @@ vlib_thread_init (vlib_main_t * vm)
       if (clib_bitmap_get (avail_cpu, tm->main_lcore) == 0)
 	{
 	  if (tm->cpu_translate)
-	    return clib_error_return (
-	      0,
-	      "cpu %u (relative cpu %u) is not available to be used"
-	      " for the main thread in relative mode",
-	      tm->main_lcore,
-	      os_translate_cpu_from_affinity_bitmap (tm->main_lcore));
+	    error = clib_error_return (0,
+				       "cpu %u (relative cpu %u) is not available to be used"
+				       " for the main thread in relative mode",
+				       tm->main_lcore,
+				       os_translate_cpu_from_affinity_bitmap (tm->main_lcore));
 	  else
-	    return clib_error_return (0,
-				      "cpu %u is not available to be used"
-				      " for the main thread",
-				      tm->main_lcore);
+	    error = clib_error_return (0,
+				       "cpu %u is not available to be used"
+				       " for the main thread",
+				       tm->main_lcore);
+	  goto error;
 	}
       avail_cpu = clib_bitmap_set (avail_cpu, tm->main_lcore, 0);
     }
@@ -290,8 +296,8 @@ vlib_thread_init (vlib_main_t * vm)
       if (pthread_setaffinity_np (pthread_self (), sizeof (cpu_set_t),
 				  &cpuset))
 	{
-	  return clib_error_return (0, "could not pin main thread to cpu %u",
-				    tm->main_lcore);
+	  error = clib_error_return (0, "could not pin main thread to cpu %u", tm->main_lcore);
+	  goto error;
 	}
     }
 
@@ -353,17 +359,17 @@ vlib_thread_init (vlib_main_t * vm)
             if (clib_bitmap_get(avail_cpu, c) == 0)
 	      {
 		if (tm->cpu_translate)
-		  return clib_error_return (
-		    0,
-		    "cpu %u (relative cpu %u) is not available to be used"
-		    " for the '%s' thread in relative mode",
-		    c, os_translate_cpu_from_affinity_bitmap (c), tr->name);
+		  error =
+		    clib_error_return (0,
+				       "cpu %wu (relative cpu %u) is not available to be used"
+				       " for the '%s' thread in relative mode",
+				       c, os_translate_cpu_from_affinity_bitmap (c), tr->name);
 		else
-		  return clib_error_return (
-		    0,
-		    "cpu %u is not available to be used"
-		    " for the '%s' thread",
-		    c, tr->name);
+		  error = clib_error_return (0,
+					     "cpu %wu is not available to be used"
+					     " for the '%s' thread",
+					     c, tr->name);
+		goto error;
 	      }
 
 	    avail_cpu = clib_bitmap_set (avail_cpu, c, 0);
@@ -386,10 +392,13 @@ vlib_thread_init (vlib_main_t * vm)
 		}
 
 	      if (c == ~0)
-		return clib_error_return (0,
-					  "no available cpus to be used for"
-					  " the '%s' thread #%u",
-					  tr->name, j);
+		{
+		  error = clib_error_return (0,
+					     "no available cpus to be used for"
+					     " the '%s' thread #%u",
+					     tr->name, j);
+		  goto error;
+		}
 
 	      avail_cpu = clib_bitmap_set (avail_cpu, 0, avail_c0);
 	      avail_cpu = clib_bitmap_set (avail_cpu, c, 0);
@@ -412,12 +421,10 @@ vlib_thread_init (vlib_main_t * vm)
 			CLIB_CACHE_LINE_BYTES);
   vec_validate (vlib_thread_stacks, vec_len (vlib_worker_threads) - 1);
   return 0;
-}
 
-void vl_msg_api_handler_no_free (void *) __attribute__ ((weak));
-void
-vl_msg_api_handler_no_free (void *v)
-{
+error:
+  clib_bitmap_free (avail_cpu);
+  return error;
 }
 
 /* To be called by vlib worker threads upon startup */
@@ -611,9 +618,6 @@ start_workers (vlib_main_t * vm)
       vlib_worker_threads->node_reforks_required =
 	clib_mem_alloc_aligned (sizeof (u32), CLIB_CACHE_LINE_BYTES);
 
-      /* We'll need the rpc vector lock... */
-      clib_spinlock_init (&vm->pending_rpc_lock);
-
       /* Ask for an initial barrier sync */
       *vlib_worker_threads->workers_at_barrier = 0;
       *vlib_worker_threads->wait_at_barrier = 1;
@@ -678,9 +682,6 @@ start_workers (vlib_main_t * vm)
 			   sizeof (*vm_clone));
 
 	      vm_clone->thread_index = worker_thread_index;
-	      vm_clone->pending_rpc_requests = 0;
-	      vec_validate (vm_clone->pending_rpc_requests, 0);
-	      vec_set_len (vm_clone->pending_rpc_requests, 0);
 	      clib_memset (&vm_clone->random_buffer, 0,
 			   sizeof (vm_clone->random_buffer));
 	      clib_spinlock_init
@@ -1068,6 +1069,7 @@ vlib_worker_thread_node_refork (void)
   nm_clone->processes = vec_dup_aligned (nm->processes,
 					 CLIB_CACHE_LINE_BYTES);
   nm_clone->node_by_error = nm->node_by_error;
+  nm_clone->node_by_name = nm->node_by_name;
 }
 
 void
@@ -1100,7 +1102,8 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
   vlib_thread_registration_t *tr;
   uword *p;
   vlib_thread_main_t *tm = &vlib_thread_main;
-  u8 *name;
+  u8 *name = 0;
+  clib_error_t *error;
   uword *bitmap;
   u32 count;
   int use_corelist = 0;
@@ -1144,22 +1147,29 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
 	{
 	  p = hash_get_mem (tm->thread_registrations_by_name, name);
 	  if (p == 0)
-	    return clib_error_return (0, "no such thread type '%s'", name);
+	    {
+	      error = clib_error_return (0, "no such thread type '%s'", name);
+	      goto error;
+	    }
 
 	  tr = (vlib_thread_registration_t *) p[0];
 
 	  if (tr->use_pthreads)
-	    return clib_error_return (0,
-				      "corelist cannot be set for '%s' threads",
-				      name);
+	    {
+	      error = clib_error_return (0, "corelist cannot be set for '%s' threads", name);
+	      goto error;
+	    }
 	  if (tr->count)
-	    return clib_error_return
-	      (0, "core placement of '%s' threads is already configured",
-	       name);
+	    {
+	      error =
+		clib_error_return (0, "core placement of '%s' threads is already configured", name);
+	      goto error;
+	    }
 
 	  tr->coremask = bitmap;
 	  tr->count = clib_bitmap_count_set_bits (tr->coremask);
 	  use_corelist = 1;
+	  vec_free (name);
 	}
       else
 	if (unformat
@@ -1172,18 +1182,26 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
 	{
 	  p = hash_get_mem (tm->thread_registrations_by_name, name);
 	  if (p == 0)
-	    return clib_error_return (0, "no such thread type 3 '%s'", name);
+	    {
+	      error = clib_error_return (0, "no such thread type 3 '%s'", name);
+	      goto error;
+	    }
 
 	  tr = (vlib_thread_registration_t *) p[0];
 
 	  if (tr->fixed_count)
-	    return clib_error_return
-	      (0, "number of '%s' threads not configurable", name);
+	    {
+	      error = clib_error_return (0, "number of '%s' threads not configurable", name);
+	      goto error;
+	    }
 	  if (tr->count)
-	    return clib_error_return
-	      (0, "number of '%s' threads is already configured", name);
+	    {
+	      error = clib_error_return (0, "number of '%s' threads is already configured", name);
+	      goto error;
+	    }
 
 	  tr->count = count;
+	  vec_free (name);
 	}
       else
 	break;
@@ -1263,6 +1281,10 @@ cpu_config (vlib_main_t * vm, unformat_input_t * input)
     }
 
   return 0;
+
+error:
+  vec_free (name);
+  return error;
 }
 
 VLIB_EARLY_CONFIG_FUNCTION (cpu_config, "cpu");
@@ -1552,7 +1574,6 @@ vlib_workers_sync (void)
       clib_thread_index_t thread_index = vlib_get_thread_index ();
       vlib_rpc_call_main_thread (vlib_worker_sync_rpc, (u8 *) &thread_index,
 				 sizeof (thread_index));
-      vlib_worker_flush_pending_rpc_requests (vlib_get_main ());
     }
 
   /* Wait until main thread asks for barrier */
@@ -1624,19 +1645,6 @@ vlib_worker_wait_one_loop (void)
 
   vec_free (counts);
   return;
-}
-
-void
-vlib_worker_flush_pending_rpc_requests (vlib_main_t *vm)
-{
-  vlib_main_t *vm_global = vlib_get_first_main ();
-
-  ASSERT (vm != vm_global);
-
-  clib_spinlock_lock_if_init (&vm_global->pending_rpc_lock);
-  vec_append (vm_global->pending_rpc_requests, vm->pending_rpc_requests);
-  vec_reset_length (vm->pending_rpc_requests);
-  clib_spinlock_unlock_if_init (&vm_global->pending_rpc_lock);
 }
 
 void
@@ -1756,13 +1764,10 @@ threads_init (vlib_main_t * vm)
 VLIB_INIT_FUNCTION (threads_init);
 
 static clib_error_t *
-show_clock_command_fn (vlib_main_t * vm,
-		       unformat_input_t * input, vlib_cli_command_t * cmd)
+show_clock_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  int verbose = 0;
+  int verbose = cli_flag (ctx, "verbose");
   clib_timebase_t _tb, *tb = &_tb;
-
-  (void) unformat (input, "verbose %=", &verbose, 1);
 
   clib_timebase_init (tb, 0 /* GMT */ , CLIB_TIMEBASE_DAYLIGHT_NONE,
 		      &vm->clib_time);
@@ -1788,11 +1793,11 @@ show_clock_command_fn (vlib_main_t * vm,
   return 0;
 }
 
-VLIB_CLI_COMMAND (f_command, static) =
-{
+VLIB_CLI_COMMAND (f_command, static) = {
   .path = "show clock",
-  .short_help = "show clock",
-  .function = show_clock_command_fn,
+  .short_help = "Show the clocks of the threads",
+  .args = CLI_ARGS (CLI_FLAG ("verbose", .help = "more details")),
+  .handler = show_clock_command_fn,
 };
 
 vlib_thread_main_t *

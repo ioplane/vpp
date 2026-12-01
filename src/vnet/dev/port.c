@@ -246,6 +246,27 @@ vnet_dev_port_start_all_tx_queues (vlib_main_t *vm, vnet_dev_port_t *port)
   return rv;
 }
 
+/* only from the port start op, the rx node runs on no thread until it
+ * returns */
+void
+vnet_dev_port_set_rx_node (vlib_main_t *vm, vnet_dev_port_t *port, vnet_dev_node_t *rx_node)
+{
+  vlib_node_function_t *fn;
+  vlib_node_t *n;
+
+  port->rx_node = *rx_node;
+  if (!port->rx_node_assigned)
+    return;
+
+  n = vlib_get_node (vm, vnet_dev_get_port_rx_node_index (port));
+  fn = vlib_node_get_preferred_node_fn_variant (vm, rx_node->registrations);
+  n->node_fn_registrations = rx_node->registrations;
+  n->function = fn;
+  n->format_trace = rx_node->format_trace;
+  foreach_vlib_main ()
+    vlib_node_get_runtime (this_vlib_main, n->index)->function = fn;
+}
+
 vnet_dev_rv_t
 vnet_dev_port_start (vlib_main_t *vm, vnet_dev_port_t *port)
 {
@@ -331,7 +352,10 @@ vnet_dev_port_add (vlib_main_t *vm, vnet_dev_t *dev, vnet_dev_port_id_t id,
   port->tx_node = *args->tx_node;
 
   if (port->attr.caps.rss)
-    port->rss_config = args->port.default_rss_config;
+    {
+      port->rss_config = args->port.default_rss_config;
+      vnet_dev_rss_config_set_defaults (port);
+    }
 
   if (args->port.args)
     port->args = clib_args_init (args->port.args);
@@ -413,8 +437,11 @@ vnet_dev_port_cfg_change_req_validate (vlib_main_t *vm, vnet_dev_port_t *port,
     case VNET_DEV_PORT_CFG_SET_RSS_CONFIG:
       if (!port->attr.caps.rss)
 	return VNET_DEV_ERR_NOT_SUPPORTED;
-      if (req->rss_config.set_key == 0 && req->rss_config.set_lut == 0)
+      if (vnet_dev_rss_config_is_set (&req->rss_config) == 0)
 	return VNET_DEV_ERR_INVALID_DATA;
+      rv = vnet_dev_rss_config_validate (port, &req->rss_config, 0);
+      if (rv != VNET_DEV_OK)
+	return rv;
       if ((req->rss_config.set_key &&
 	   (req->rss_config.key_len == 0 ||
 	    req->rss_config.key_len > ARRAY_LEN (req->rss_config.key))) ||
@@ -554,18 +581,7 @@ vnet_dev_port_cfg_change (vlib_main_t *vm, vnet_dev_port_t *port,
       break;
 
     case VNET_DEV_PORT_CFG_SET_RSS_CONFIG:
-      if (req->rss_config.set_key)
-	{
-	  clib_memcpy (port->rss_config.key, req->rss_config.key, sizeof (port->rss_config.key));
-	  port->rss_config.key_len = req->rss_config.key_len;
-	  port->rss_config.set_key = 1;
-	}
-      if (req->rss_config.set_lut)
-	{
-	  clib_memcpy (port->rss_config.lut, req->rss_config.lut, sizeof (port->rss_config.lut));
-	  port->rss_config.lut_len = req->rss_config.lut_len;
-	  port->rss_config.set_lut = 1;
-	}
+      vnet_dev_rss_config_merge (&port->rss_config, &req->rss_config);
       break;
 
     default:
@@ -573,6 +589,21 @@ vnet_dev_port_cfg_change (vlib_main_t *vm, vnet_dev_port_t *port,
     }
 
   return VNET_DEV_OK;
+}
+
+/* Duplex goes with a link that is up, once the driver has reported it. */
+static vnet_hw_interface_flags_t
+vnet_dev_port_hw_flags (vnet_dev_port_t *port)
+{
+  vnet_hw_interface_flags_t flags = VNET_HW_INTERFACE_FLAG_LINK_UP;
+
+  if (!port->link_up)
+    return 0;
+
+  if (port->duplex_known)
+    flags |=
+      port->full_duplex ? VNET_HW_INTERFACE_FLAG_FULL_DUPLEX : VNET_HW_INTERFACE_FLAG_HALF_DUPLEX;
+  return flags;
 }
 
 void
@@ -593,23 +624,30 @@ vnet_dev_port_state_change (vlib_main_t *vm, vnet_dev_port_t *port,
       log_debug (port->dev, "port speed changed to %u", changes.link_speed);
     }
 
+  if (changes.change.link_duplex)
+    {
+      port->duplex_known = 1;
+      port->full_duplex = changes.full_duplex;
+      log_debug (port->dev, "port duplex changed to %s", changes.full_duplex ? "full" : "half");
+    }
+
   if (changes.change.link_state)
     {
       port->link_up = changes.link_state;
-      if (ifs)
-	{
-	  vnet_hw_interface_set_flags (
-	    vnm, ifs->primary_interface.hw_if_index,
-	    changes.link_state ? VNET_HW_INTERFACE_FLAG_LINK_UP : 0);
-	  pool_foreach_pointer (sif, ifs->secondary_interfaces)
-	    {
-	      vnet_hw_interface_set_flags (
-		vnm, sif->hw_if_index,
-		changes.link_state ? VNET_HW_INTERFACE_FLAG_LINK_UP : 0);
-	    }
-	}
       log_debug (port->dev, "port link state changed to %s",
 		 changes.link_state ? "up" : "down");
+    }
+
+  if ((changes.change.link_state || changes.change.link_duplex) && ifs)
+    {
+      vnet_hw_interface_flags_t flags = vnet_dev_port_hw_flags (port);
+
+      vnet_error_report (
+	vnet_hw_interface_set_flags (vnm, ifs->primary_interface.hw_if_index, flags));
+      pool_foreach_pointer (sif, ifs->secondary_interfaces)
+	{
+	  vnet_error_report (vnet_hw_interface_set_flags (vnm, sif->hw_if_index, flags));
+	}
     }
 }
 
@@ -792,9 +830,8 @@ vnet_dev_port_if_create (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
       sw = vnet_get_hw_sw_interface (vnm, hw_if_index);
       hw = vnet_get_hw_interface (vnm, hw_if_index);
       sw_if_index = ifs->primary_interface.sw_if_index = sw->sw_if_index;
-      vnet_hw_interface_set_flags (
-	vnm, ifs->primary_interface.hw_if_index,
-	port->link_up ? VNET_HW_INTERFACE_FLAG_LINK_UP : 0);
+      vnet_error_report (vnet_hw_interface_set_flags (vnm, ifs->primary_interface.hw_if_index,
+						      vnet_dev_port_hw_flags (port)));
       if (port->speed)
 	vnet_hw_interface_set_link_speed (
 	  vnm, ifs->primary_interface.hw_if_index, port->speed);
@@ -811,6 +848,10 @@ vnet_dev_port_if_create (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
 
       if (caps)
 	vnet_hw_if_set_caps (vnm, hw_if_index, caps);
+
+      /* the NIC filters destination MACs, so ethernet-input can skip it */
+      if (port->attr.caps.mac_filter)
+	ethernet_set_flags (vnm, hw_if_index, ETHERNET_INTERFACE_FLAG_DEFAULT_L3);
 
       if (port->attr.speed_caps)
 	hw->supported_link_speeds = port->attr.speed_caps;
@@ -1044,9 +1085,8 @@ vnet_dev_port_add_sec_if (vlib_main_t *vm, vnet_dev_port_t *port, void *ptr)
 	vnet_dev_default_next_index_by_port_type[port->attr.type];
       sif->interface_created = 1;
       vnet_dev_port_update_tx_node_runtime (vm, port);
-      vnet_hw_interface_set_flags (
-	vnm, sif->hw_if_index,
-	port->link_up ? VNET_HW_INTERFACE_FLAG_LINK_UP : 0);
+      vnet_error_report (
+	vnet_hw_interface_set_flags (vnm, sif->hw_if_index, vnet_dev_port_hw_flags (port)));
       if (port->speed)
 	vnet_hw_interface_set_link_speed (vnm, sif->hw_if_index, port->speed);
 

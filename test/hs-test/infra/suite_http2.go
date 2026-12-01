@@ -25,6 +25,7 @@ import (
 var h2Tests = map[string][]func(s *Http2Suite){}
 var h2SoloTests = map[string][]func(s *Http2Suite){}
 var h2MWTests = map[string][]func(s *Http2Suite){}
+var h2StartupConfigs = map[string]Stanza{}
 
 const (
 	h2specdFromPort   int = 30000
@@ -58,6 +59,14 @@ func RegisterH2SoloTests(tests ...func(s *Http2Suite)) {
 }
 func RegisterH2MWTests(tests ...func(s *Http2Suite)) {
 	h2MWTests[GetTestFilename()] = tests
+}
+
+func SetHttp2TestStartupConfig(config Stanza, tests ...func(s *Http2Suite)) {
+	filename := GetTestFilename()
+	for _, test := range tests {
+		funcName := runtime.FuncForPC(reflect.ValueOf(test).Pointer()).Name()
+		h2StartupConfigs[filename+"/"+strings.Split(funcName, ".")[2]] = config
+	}
 }
 
 func (s *Http2Suite) SetupSuite() {
@@ -157,7 +166,7 @@ var _ = Describe("Http2Suite", Ordered, ContinueOnFailure, Label("HTTP", "HTTP2"
 		s.SetupSuite()
 	})
 	BeforeEach(func() {
-		s.SetupTest()
+		s.SetupTest(h2StartupConfigs[CurrentSpecReport().LeafNodeText])
 	})
 	AfterAll(func() {
 		s.TeardownSuite()
@@ -239,7 +248,9 @@ var _ = DescribeMWSuite("Http2MWSuite", []string{"HTTP", "HTTP2", "MW"}, func() 
 })
 
 type h2specTest struct {
-	desc string
+	desc      string
+	cliServer bool
+	fifoSize  int // KiB; defaults to 16
 }
 
 var genericTests = []h2specTest{
@@ -249,31 +260,26 @@ var genericTests = []h2specTest{
 	{desc: "generic/2/3"},
 	{desc: "generic/2/4"},
 	{desc: "generic/2/5"},
-	// TODO: message framing without content length using END_STREAM flag
-	// {desc: "generic/3.1/1"},
-	// {desc: "generic/3.1/2"},
-	// {desc: "generic/3.1/3"},
+	{desc: "generic/3.1/1", cliServer: true},
+	{desc: "generic/3.1/2", cliServer: true},
+	{desc: "generic/3.1/3", cliServer: true},
 	{desc: "generic/3.2/1"},
 	{desc: "generic/3.2/2"},
 	{desc: "generic/3.2/3"},
 	// generic/3.3/* PRIORITY is deprecated
-	// TODO: message framing without content length using END_STREAM flag
-	// {desc: "generic/3.4/1"},
+	{desc: "generic/3.4/1", cliServer: true},
 	{desc: "generic/3.5/1"},
 	{desc: "generic/3.7/1"},
 	{desc: "generic/3.8/1"},
 	{desc: "generic/3.9/1"},
 	{desc: "generic/3.9/2"},
-	// TODO: CONTINUATION
-	//{desc: "generic/3.10/1"},
-	//{desc: "generic/3.10/2"},
+	{desc: "generic/3.10/1", cliServer: true},
+	{desc: "generic/3.10/2", cliServer: true},
 	{desc: "generic/4/1"},
 	// HEAD method not supported
 	// {desc: "generic/4/2"},
-	// TODO: message framing without content length using END_STREAM flag
-	// {desc: "generic/4/3"},
-	// message framing using trailer section not supported
-	// {desc: "generic/4/4"},
+	{desc: "generic/4/3", cliServer: true},
+	{desc: "generic/4/4", cliServer: true},
 	{desc: "generic/5/1"},
 	{desc: "generic/5/2"},
 	{desc: "generic/5/3"},
@@ -307,8 +313,8 @@ var http2Tests = []h2specTest{
 	{desc: "http2/4.1/1"},
 	{desc: "http2/4.1/2"},
 	{desc: "http2/4.1/3"},
-	// TODO: message framing without content length using END_STREAM flag
-	// {desc: "http2/4.2/1"},
+	// The initial stream window must fit a 16 KiB DATA frame after reserving room for headers.
+	{desc: "http2/4.2/1", cliServer: true, fifoSize: 64},
 	{desc: "http2/4.2/2"},
 	{desc: "http2/4.2/3"},
 	{desc: "http2/4.3/1"},
@@ -363,14 +369,12 @@ var http2Tests = []h2specTest{
 	{desc: "http2/6.8/1"},
 	{desc: "http2/6.9.1/1"},
 	{desc: "http2/6.9.1/2"},
-	// TODO: message framing without content length using END_STREAM flag
-	// {desc: "http2/6.9.1/3"},
+	{desc: "http2/6.9.1/3", cliServer: true},
 	{desc: "http2/6.9.2/1"},
 	{desc: "http2/6.9.2/2"},
 	{desc: "http2/6.9.2/3"},
 	{desc: "http2/6.9/1"},
-	// TODO: message framing without content length using END_STREAM flag
-	// {desc: "http2/6.9/2"},
+	{desc: "http2/6.9/2", cliServer: true},
 	{desc: "http2/6.9/3"},
 	{desc: "http2/6.10/1"},
 	{desc: "http2/6.10/2"},
@@ -379,8 +383,7 @@ var http2Tests = []h2specTest{
 	{desc: "http2/6.10/5"},
 	{desc: "http2/6.10/6"},
 	{desc: "http2/7/1"},
-	// TODO: message framing without content length using END_STREAM flag
-	// {desc: "http2/7/2"},
+	{desc: "http2/7/2", cliServer: true},
 	{desc: "http2/8.1.2.1/1"},
 	{desc: "http2/8.1.2.1/2"},
 	{desc: "http2/8.1.2.1/3"},
@@ -408,52 +411,49 @@ var extrasTests = []h2specTest{
 	{desc: "extras/5/1"},
 }
 
-const (
-	GenericTestGroup int = 1
-	HpackTestGroup   int = 2
-	Http2TestGroup   int = 3
-	ExtrasTestGroup  int = 4
-)
+var _ = describeH2SpecSuite("H2SpecSuite", http2Tests, http2.Spec)
+var _ = describeH2SpecSuite("H2SpecSuiteGeneric", genericTests, generic.Spec)
+var _ = describeH2SpecSuite("H2SpecSuiteHPACK", hpackTests, hpack.Spec)
+var _ = describeH2SpecSuite("H2SpecSuiteExtras", extrasTests, h2spec_extras.Spec)
 
-var specs = []struct {
-	tg    int
-	tests []h2specTest
-}{
-	{GenericTestGroup, genericTests},
-	{HpackTestGroup, hpackTests},
-	{Http2TestGroup, http2Tests},
-	{ExtrasTestGroup, extrasTests},
-}
+func describeH2SpecSuite(name string, tests []h2specTest, newTestGroup func() *spec.TestGroup) bool {
+	return Describe(name, Ordered, ContinueOnFailure, Label("HTTP", "HTTP2", "H2Spec"), func() {
+		var s Http2Suite
+		BeforeAll(func() {
+			s.SetupSuite()
+		})
+		BeforeEach(func() {
+			s.SetupTest()
+		})
+		AfterAll(func() {
+			s.TeardownSuite()
+		})
+		AfterEach(func() {
+			s.TeardownTest()
+		})
 
-var _ = Describe("H2SpecSuite", Ordered, ContinueOnFailure, Label("HTTP", "HTTP2", "H2Spec"), func() {
-	var s Http2Suite
-	BeforeAll(func() {
-		s.SetupSuite()
-	})
-	BeforeEach(func() {
-		s.SetupTest()
-	})
-	AfterAll(func() {
-		s.TeardownSuite()
-	})
-	AfterEach(func() {
-		s.TeardownTest()
-	})
-
-	for _, sp := range specs {
-		for _, test := range sp.tests {
-			test := test
+		for _, test := range tests {
 			testName := "http2_test.go/h2spec_" + strings.ReplaceAll(test.desc, "/", "_")
 			It(testName, func(ctx SpecContext) {
 				Log("[* TEST BEGIN]: " + testName)
 				vpp := s.Containers.Vpp.VppInstance
 				serverAddress := s.VppAddr()
-				Log(vpp.Vppctl("http static server uri tls://" + serverAddress + "/" + s.Ports.Port1 + " url-handlers debug 2 fifo-size 16k"))
-				Log(vpp.Vppctl("test-url-handler enable"))
+				path := "/test1"
+				fifoSize := test.fifoSize
+				if fifoSize == 0 {
+					fifoSize = 16
+				}
+				if test.cliServer {
+					Log(vpp.Vppctl(fmt.Sprintf("http cli server fifo-size %d uri https://%s:%s", fifoSize, serverAddress, s.Ports.Port1)))
+					path = "/echo"
+				} else {
+					Log(vpp.Vppctl(fmt.Sprintf("http static server uri tls://%s/%s url-handlers debug 2 fifo-size %dk", serverAddress, s.Ports.Port1, fifoSize)))
+					Log(vpp.Vppctl("test-url-handler enable"))
+				}
 				conf := &config.Config{
 					Host:         serverAddress,
 					Port:         s.Ports.Port1AsInt,
-					Path:         "/test1",
+					Path:         path,
 					Timeout:      time.Second * 5,
 					MaxHeaderLen: 4096,
 					TLS:          true,
@@ -466,17 +466,7 @@ var _ = Describe("H2SpecSuite", Ordered, ContinueOnFailure, Label("HTTP", "HTTP2
 				r, w, _ := os.Pipe()
 				os.Stdout = w
 
-				var tg *spec.TestGroup
-				switch sp.tg {
-				case GenericTestGroup:
-					tg = generic.Spec()
-				case HpackTestGroup:
-					tg = hpack.Spec()
-				case Http2TestGroup:
-					tg = http2.Spec()
-				case ExtrasTestGroup:
-					tg = h2spec_extras.Spec()
-				}
+				tg := newTestGroup()
 				tg.Test(conf)
 
 				oChan := make(chan string)
@@ -494,8 +484,8 @@ var _ = Describe("H2SpecSuite", Ordered, ContinueOnFailure, Label("HTTP", "HTTP2
 				AssertEqual(0, tg.FailedCount)
 			}, SpecTimeout(TestTimeout))
 		}
-	}
-})
+	})
+}
 
 func h2specdVerifyResult(s Http2Suite, nExecuted int) bool {
 	client := NewHttpClient(time.Second*5, false)
@@ -537,19 +527,19 @@ var _ = Describe("H2SpecClientSuite", Ordered, Serial, Label("HTTP", "HTTP2", "H
 		{desc: "client/4.1/1", portOffset: 1},
 		{desc: "client/4.1/2", portOffset: 2},
 		{desc: "client/4.1/3", portOffset: 3},
-		// TODO: message framing without content length using END_STREAM flag
-		//{desc: "client/4.2/1", portOffset: 4},
-		//{desc: "client/4.2/2", portOffset: 5},
+		// Leave room for a 16 KiB DATA frame and keep a second stream open
+		// while h2spec checks the PING ACK after the first response ends.
+		{desc: "client/4.2/1", portOffset: 4, clientExtraArgs: "fifo-size 64k streams 2 repeat 2 "},
+		{desc: "client/4.2/2", portOffset: 5},
 		{desc: "client/4.2/3", portOffset: 6},
 		{desc: "client/4.3/1", portOffset: 7},
 		{desc: "client/5.1/1", portOffset: 8},
 		{desc: "client/5.1/2", portOffset: 9},
 		{desc: "client/5.1/3", portOffset: 10},
 		{desc: "client/5.1/4", portOffset: 11},
-		// TODO: message framing without content length using END_STREAM flag
-		//{desc: "client/5.1/5", portOffset: 12},
-		//{desc: "client/5.1/6", portOffset: 13},
-		//{desc: "client/5.1/7", portOffset: 14},
+		{desc: "client/5.1/5", portOffset: 12},
+		{desc: "client/5.1/6", portOffset: 13},
+		{desc: "client/5.1/7", portOffset: 14},
 		{desc: "client/5.1/8", portOffset: 15},
 		{desc: "client/5.1/9", portOffset: 16, clientExtraArgs: "repeat 2 "},
 		{desc: "client/5.1/10", portOffset: 17, clientExtraArgs: "repeat 2 "},
@@ -583,12 +573,10 @@ var _ = Describe("H2SpecClientSuite", Ordered, Serial, Label("HTTP", "HTTP2", "H
 		{desc: "client/6.7/4", portOffset: 44},
 		{desc: "client/6.8/1", portOffset: 45},
 		{desc: "client/6.9/1", portOffset: 46},
-		// TODO: message framing without content length using END_STREAM flag
-		//{desc: "client/6.9/2", portOffset: 47},
+		{desc: "client/6.9/2", portOffset: 47},
 		{desc: "client/6.9/3", portOffset: 48},
 		{desc: "client/6.9.1/1", portOffset: 49},
-		// TODO: message framing without content length using END_STREAM flag
-		//{desc: "client/6.9.1/2", portOffset: 50},
+		{desc: "client/6.9.1/2", portOffset: 50},
 		{desc: "client/6.10/1", portOffset: 51, clientExtraArgs: "repeat 2 "},
 		{desc: "client/6.10/2", portOffset: 52},
 		{desc: "client/6.10/3", portOffset: 53},

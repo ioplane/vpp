@@ -213,7 +213,9 @@ quic_connect_stream (transport_endpoint_cfg_t *tep, session_t *stream_session,
   sctx->quic_connection_ctx_id = qctx->c_c_index;
   sctx->c_c_index = sctx_index;
   sctx->c_flags |= TRANSPORT_CONNECTION_F_NO_LOOKUP;
-  sctx->flags |= QUIC_F_IS_STREAM;
+  /* Start TX-drained so RX consumption can schedule receive-window updates
+   * before the first application write. */
+  sctx->flags |= QUIC_F_IS_STREAM | QUIC_F_STREAM_TX_DRAINED;
   sctx->udp_session_handle = qctx->udp_session_handle;
   sctx->crypto_context_index = qctx->crypto_context_index;
 
@@ -372,7 +374,7 @@ quic_start_listen (u32 quic_listen_session_index,
 
   QUIC_DBG (2, "Listening UDP session 0x%lx",
 	    session_handle (udp_listen_session));
-  QUIC_DBG (2, "Listening QUIC session 0x%lx", quic_listen_session_index);
+  QUIC_DBG (2, "Listening QUIC session 0x%x", quic_listen_session_index);
   return lctx_index;
 }
 
@@ -519,6 +521,10 @@ quic_udp_session_cleanup_callback (session_t *udp_session,
     return;
 
   ctx = quic_ctx_get (udp_session->opaque, udp_session->thread_index);
+  /* Session layer can clean up a udp session that quic did not close, e.g., on quic app detach,
+   * before its connection is accepted */
+  quic_conn_timer_stop (&quic_wrk_ctx_get (qm, ctx->c_thread_index)->timer_wheel, ctx,
+			QUIC_TIMER_ACCEPT);
   quic_conn_timer_stop (&quic_wrk_ctx_get (qm, ctx->c_thread_index)->timer_wheel, ctx,
 			QUIC_TIMER_TX);
   quic_eng_crypto_context_release (ctx->crypto_context_index,
@@ -623,16 +629,12 @@ quic_custom_app_rx_callback (transport_connection_t * tc)
 static int
 quic_custom_tx_callback (void *s, transport_send_params_t * sp)
 {
-  session_t *stream_session = (session_t *) s;
-  quic_ctx_t *ctx;
+  session_t *session = s;
+  quic_ctx_t *ctx = quic_ctx_get (session->connection_index, session->thread_index);
 
-  ctx = quic_ctx_get (stream_session->connection_index,
-		      stream_session->thread_index);
   if (PREDICT_FALSE (!quic_ctx_is_stream (ctx)))
     {
-      /* this is invoked from quic_update_timer when we need to send
-       * immediately */
-      quic_eng_send_packets (ctx);
+      quic_eng_send_packets (ctx, 1);
       return 0;
     }
 
@@ -640,7 +642,7 @@ quic_custom_tx_callback (void *s, transport_send_params_t * sp)
 
   /* Add stream to engine tx scheduler. This decides when stream is to send and
    * how much. If successful deschedule from session layer scheduler */
-  if (quic_eng_stream_tx (ctx, stream_session))
+  if (quic_eng_stream_tx (ctx, session))
     sp->flags |= TRANSPORT_SND_F_DESCHED;
 
   return 0;
@@ -657,7 +659,7 @@ quic_udp_session_tx_callback (session_t *udp_session)
 {
   quic_ctx_t *ctx;
   ctx = quic_ctx_get (udp_session->opaque, udp_session->thread_index);
-  quic_eng_send_packets (ctx);
+  quic_eng_send_packets (ctx, 0);
   return 0;
 }
 
@@ -667,11 +669,10 @@ quic_common_get_transport_endpoint (quic_ctx_t *ctx,
 				    transport_endpoint_t *tep_lcl)
 {
   session_t *udp_session;
-  if (!quic_ctx_is_stream (ctx))
-    {
-      udp_session = session_get_from_handle (ctx->udp_session_handle);
-      session_get_endpoint (udp_session, tep_rmt, tep_lcl);
-    }
+  if (quic_ctx_is_stream (ctx))
+    ctx = quic_ctx_get (ctx->quic_connection_ctx_id, ctx->c_thread_index);
+  udp_session = session_get_from_handle (ctx->udp_session_handle);
+  session_get_endpoint (udp_session, tep_rmt, tep_lcl);
 }
 
 static void
@@ -741,6 +742,7 @@ quic_session_attribute (u32 ctx_index, clib_thread_index_t thread_index,
       break;
     case TRANSPORT_ENDPT_ATTR_TLS_PEER_CERT:
     case TRANSPORT_ENDPT_ATTR_TLS_PROFILE_INFO:
+    case TRANSPORT_ENDPT_ATTR_TLS_SERVER_NAME:
       if (quic_eng_ctx_attribute (ctx, 1 /* is_get */, attr) < 0)
 	return -1;
       break;
@@ -919,6 +921,37 @@ quic_cleanup_ho (u32 ctx_index)
     }
 }
 
+static void
+quic_cleanup_rpc (void *arg)
+{
+  clib_thread_index_t thread_index = vlib_get_thread_index ();
+  u32 ctx_index = pointer_to_uword (arg);
+  quic_ctx_t *ctx;
+
+  /* Connection might have been closed meanwhile */
+  if (pool_is_free_index (quic_wrk_ctx_get (&quic_main, thread_index)->ctx_pool, ctx_index))
+    return;
+  ctx = quic_ctx_get (ctx_index, thread_index);
+  if (ctx->flags & QUIC_F_NO_APP_SESSION)
+    quic_eng_proto_on_close (ctx_index, thread_index);
+}
+
+static void
+quic_cleanup (u32 ctx_index, clib_thread_index_t thread_index)
+{
+  quic_ctx_t *ctx;
+
+  /* Client detached after its half-open migrated to the connection's thread
+   * but before the handshake completed. Close connection on its thread */
+  ctx = quic_ctx_get (ctx_index, thread_index);
+  if (ctx->conn_state > QUIC_CONN_STATE_HANDSHAKE)
+    return;
+  QUIC_DBG (2, "app detach before handshake completed, ctx_index %u", ctx_index);
+  ctx->flags |= QUIC_F_NO_APP_SESSION;
+  session_send_rpc_evt_to_thread (thread_index, quic_cleanup_rpc,
+				  uword_to_pointer (ctx_index, void *));
+}
+
 static const transport_proto_vft_t quic_proto = {
   .enable = quic_enable,
   .connect = quic_connect_connection,
@@ -931,6 +964,7 @@ static const transport_proto_vft_t quic_proto = {
   .get_connection = quic_connection_get,
   .get_listener = quic_listener_get,
   .get_half_open = quic_half_open_get,
+  .cleanup = quic_cleanup,
   .cleanup_ho = quic_cleanup_ho,
   .update_time = quic_update_time,
   .app_rx_evt = quic_custom_app_rx_callback,

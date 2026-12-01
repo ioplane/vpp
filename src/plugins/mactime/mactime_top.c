@@ -5,12 +5,12 @@
 #include <vppinfra/vec.h>
 #include <mactime/mactime_device.h>
 #include <vlibapi/api_common.h>
-#include <vlibmemory/memory_client.h>
-#include <vlibmemory/api.h>
+#include <vlibapi/memory_client.h>
+#include <vlib/api/api.h>
+#include <vlibapi/socket_client.h>
 #include <vnet/api_errno.h>
 #include <svm/queue.h>
 
-#include <vnet/format_fns.h>
 #include <mactime/mactime.api_types.h>
 #include <mactime/mactime.api_enum.h>
 
@@ -106,27 +106,25 @@ vl_api_mactime_details_t_handler (vl_api_mactime_details_t * mp)
     }
 }
 
-#define vl_endianfun		/* define message structures */
-#include <mactime/mactime.api.h>
-#undef vl_endianfun
-
-/* instantiate all the print functions we know about */
-#define vl_printfun
-#include <mactime/mactime.api.h>
-#undef vl_printfun
-
 #define vl_api_version(n,v) static u32 api_version = v;
 #include <mactime/mactime.api.h>
 #undef vl_api_version
 
+/* the API descriptors of the file, to check the size of the messages */
+#include <vlibapi/api_desc.h>
+#include <mactime/mactime.api_desc.c>
+
 static int
-connect_to_vpp (char *name)
+connect_to_vpp (char *name, char *socket_name)
 {
   api_main_t *am = vlibapi_get_main ();
   mt_main_t *mm = &mt_main;
   u8 *msg_base_lookup_name;
 
-  if (vl_client_connect_to_vlib ("/vpe-api", name, 32) < 0)
+  if (vl_socket_client_connect (socket_name, name, 0 /* default buffers */))
+    return -1;
+
+  if (vl_socket_client_init_shm (0, 1 /* want_pthread */))
     return -1;
 
   mm->vl_input_queue = am->shmem_hdr->vl_input_queue;
@@ -142,13 +140,18 @@ connect_to_vpp (char *name)
   if (mm->msg_id_base == (u16) ~ 0)
     return -1;
 
-#define _(N, n)                                                               \
-  vl_msg_api_set_handlers ((VL_API_##N + mm->msg_id_base), #n,                \
-			   vl_api_##n##_t_handler, vl_api_##n##_t_endian,     \
-			   vl_api_##n##_t_format, sizeof (vl_api_##n##_t), 1, \
-			   vl_api_##n##_t_tojson, vl_api_##n##_t_fromjson);
+#define _(N, n)                                                                                    \
+  vl_msg_api_config (&(vl_msg_api_msg_config_t) {                                                  \
+    .id = VL_API_##N + mm->msg_id_base,                                                            \
+    .name = #n,                                                                                    \
+    .handler = vl_api_##n##_t_handler,                                                             \
+    .size = sizeof (vl_api_##n##_t),                                                               \
+    .traced = 1,                                                                                   \
+  });
   foreach_mactime_api_msg;
 #undef _
+
+  vl_api_desc_register (vlibapi_get_main (), &mactime_api_desc, mm->msg_id_base);
 
   return 0;
 }
@@ -452,7 +455,7 @@ main (int argc, char **argv)
 
   clib_mem_init (0, 64 << 20);
 
-  if (connect_to_vpp ("mactime_top") < 0)
+  if (connect_to_vpp ("mactime_top", argc > 2 ? argv[2] : API_SOCKET_FILE) < 0)
     {
       fformat (stderr, "vpp api client connect error\n");
       exit (1);

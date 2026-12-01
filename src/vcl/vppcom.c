@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <vcl/vppcom.h>
 #include <vcl/vcl_private.h>
 #include <svm/fifo_segment.h>
@@ -1046,7 +1047,7 @@ vcl_session_worker_update_reply_handler (vcl_worker_t * wrk, void *data)
 static void
 vcl_session_app_add_segment_handler (vcl_worker_t * wrk, void *data)
 {
-  ssvm_segment_type_t seg_type = SSVM_SEGMENT_SHM;
+  ssvm_segment_type_t seg_type = SSVM_SEGMENT_MEMFD;
   session_app_add_segment_msg_t *msg;
   u64 segment_handle;
   int fd = -1;
@@ -1054,10 +1055,7 @@ vcl_session_app_add_segment_handler (vcl_worker_t * wrk, void *data)
   msg = (session_app_add_segment_msg_t *) data;
 
   if (msg->fd_flags)
-    {
-      vcl_api_recv_fd (wrk, &fd, 1);
-      seg_type = SSVM_SEGMENT_MEMFD;
-    }
+    vcl_api_recv_fd (wrk, &fd, 1);
 
   segment_handle = msg->segment_handle;
   if (segment_handle == VCL_INVALID_SEGMENT_HANDLE)
@@ -1497,12 +1495,94 @@ vcl_set_reattach_counter ()
  *   from `vppcom_worker_register` since they were already allocated.
  */
 
+/**
+ * Check, without attaching, if vpp's api socket accepts connections. If the
+ * socket is a file, its change time is when vpp created it, so also report
+ * vpp's uptime, otherwise report -1.
+ */
+static int
+vcl_api_probe_vpp (f64 *uptime)
+{
+  clib_socket_t cs = {};
+  struct timespec now;
+  clib_error_t *err;
+  struct stat st;
+
+  *uptime = -1;
+  if (vcm->cfg.vpp_app_socket_api)
+    {
+      cs.config = (char *) vcm->cfg.vpp_app_socket_api;
+      cs.flags = CLIB_SOCKET_F_IS_CLIENT | CLIB_SOCKET_F_SEQPACKET | CLIB_SOCKET_F_BLOCKING;
+    }
+  else if (vcm->cfg.vpp_bapi_socket_name)
+    {
+      cs.config = (char *) vcm->cfg.vpp_bapi_socket_name;
+      cs.flags = CLIB_SOCKET_F_IS_CLIENT | CLIB_SOCKET_F_BLOCKING;
+    }
+  else
+    return 0;
+
+  if ((err = clib_socket_init (&cs)))
+    {
+      clib_error_free (err);
+      return -1;
+    }
+  clib_socket_close (&cs);
+
+  if (!stat (cs.config, &st) && S_ISSOCK (st.st_mode) && !clock_gettime (CLOCK_REALTIME, &now))
+    *uptime = (now.tv_sec - st.st_ctim.tv_sec) + (now.tv_nsec - st.st_ctim.tv_nsec) * 1e-9;
+
+  return 0;
+}
+
+/**
+ * When a restarted vpp's api socket comes back, its interfaces and addresses
+ * may still be getting configured, e.g., by its startup-config or a control
+ * plane. Listeners on those addresses would fail, so reattach only once the
+ * socket has been up for reattach-delay seconds.
+ */
+static int
+vcl_api_vpp_is_settled (vcl_worker_t *wrk)
+{
+  f64 now, uptime;
+
+  if (vcm->cfg.reattach_delay <= 0)
+    return 1;
+
+  /* Detached workers retry continuously, so probe vpp only now and then */
+  now = clib_time_now (&wrk->clib_time);
+  if (now < wrk->vpp_api_probe_time + 0.5)
+    return 0;
+  wrk->vpp_api_probe_time = now;
+
+  if (vcl_api_probe_vpp (&uptime))
+    {
+      wrk->vpp_api_up_time = 0;
+      return 0;
+    }
+  if (!wrk->vpp_api_up_time)
+    wrk->vpp_api_up_time = now;
+  if (uptime < 0)
+    uptime = now - wrk->vpp_api_up_time;
+  if (uptime < vcm->cfg.reattach_delay)
+    return 0;
+
+  VDBG (0, "vpp api socket up for %.1fs, reattaching", uptime);
+  wrk->vpp_api_up_time = 0;
+  return 1;
+}
+
 static void
 vcl_api_retry_attach (vcl_worker_t *wrk)
 {
   vcl_session_t *s;
+  u32 sid;
+  int rv;
 
   vcl_worker_detached_signal_mq (wrk);
+
+  if (!vcl_api_vpp_is_settled (wrk))
+    return;
 
   clib_spinlock_lock (&vcm->reattach_lock);
   if (vcl_is_first_reattach_to_execute ())
@@ -1529,11 +1609,21 @@ vcl_api_retry_attach (vcl_worker_t *wrk)
     {
       if (s->flags & VCL_SESSION_F_IS_VEP)
 	continue;
-      if (s->session_state == VCL_STATE_LISTEN)
-	vppcom_session_listen (vcl_session_handle (s), 10);
-      else
-	VDBG (0, "reattach error: %u unexpected state %d", s->session_index,
-	      s->session_state);
+      if (s->session_state != VCL_STATE_LISTEN)
+	{
+	  VDBG (0, "reattach error: %u unexpected state %d", s->session_index, s->session_state);
+	  continue;
+	}
+      sid = s->session_index;
+      if ((rv = vppcom_session_listen (vcl_session_handle (s), 10)))
+	{
+	  /* Keep it a listener not added to vpp, so a later reattach retries */
+	  VERR ("session %u: listen after reattach failed: %s", sid, vppcom_retval_str (rv));
+	  s = vcl_session_get (wrk, sid);
+	  s->session_state = VCL_STATE_LISTEN;
+	  s->flags |= VCL_SESSION_F_LISTEN_NO_MQ;
+	  s->vpp_handle = VCL_INVALID_SESSION_HANDLE;
+	}
     }
 }
 
@@ -1571,8 +1661,7 @@ vppcom_app_init_common (const char *app_name)
     vcm->app_name = format (0, "vcl_app_%d", vcm->main_pid);
 
   vcl_init_epoll_fns ();
-  fifo_segment_main_init (&vcm->segment_main, (uword) ~0,
-			  20 /* timeout in secs */);
+  fifo_segment_main_init (&vcm->segment_main, (uword) ~0);
   pool_alloc (vcm->workers, vcl_cfg->max_workers);
   clib_spinlock_init (&vcm->workers_lock);
   clib_spinlock_init (&vcm->reattach_lock);
@@ -2502,6 +2591,14 @@ vppcom_session_free_segments (uint32_t session_handle, uint32_t n_bytes)
     return;
 
   svm_fifo_dequeue_drop (s->rx_fifo, n_bytes);
+
+  /* As for reads, tell vpp if it asked to be notified of this dequeue */
+  if (PREDICT_FALSE (svm_fifo_needs_deq_ntf (s->rx_fifo, n_bytes)))
+    {
+      svm_fifo_clear_deq_ntf (s->rx_fifo);
+      app_send_io_evt_to_vpp (s->vpp_evt_q, s->rx_fifo->vpp_session_index, SESSION_IO_EVT_RX,
+			      SVM_Q_WAIT);
+    }
 
   ASSERT (s->rx_bytes_pending >= n_bytes);
   s->rx_bytes_pending -= n_bytes;
@@ -3723,6 +3820,9 @@ vppcom_epoll_wait_condvar (vcl_worker_t *wrk, struct epoll_event *events,
       if (timeout_ms > 0)
 	end = clib_time_now (&wrk->clib_time) + (timeout_ms / 1e3);
     }
+  else
+    /* Already have events, poll mq but do not block */
+    timeout_ms = 0;
 
   do
     {
@@ -3758,6 +3858,9 @@ vppcom_epoll_wait_eventfd (vcl_worker_t *wrk, struct epoll_event *events,
       if (timeout_ms > 0)
 	end = clib_time_now (&wrk->clib_time) + (timeout_ms / 1e3);
     }
+  else
+    /* Already have events, poll mq but do not block */
+    timeout_ms = 0;
 
   do
     {

@@ -23,9 +23,9 @@
 #include <vlib/vlib.h>
 #include <vlib/unix/unix.h>
 #include <vlibapi/api.h>
-#include <vlibmemory/api.h>
-#include <vlibmemory/memclnt.api_enum.h>
-#include <vlibmemory/memclnt.api_types.h>
+#include <vlib/api/api.h>
+#include <vlibapi/memclnt.api_enum.h>
+#include <vlibapi/memclnt.api_types.h>
 
 #include "vat/json_format.h"
 
@@ -133,10 +133,6 @@ typedef struct vat_main_
   /* subinterface table */
   sw_interface_subif_t *sw_if_subif_table;
 
-  /* Graph node table */
-  uword *graph_node_index_by_name;
-  vlib_node_t ***graph_nodes;
-
   /* ip tables */
   ip_details_t *ip_details_by_sw_if_index[2];
 
@@ -193,9 +189,6 @@ typedef struct vat_main_
   /* exec mode toggle */
   int exec_mode;
 
-  /* Regenerate the interface table */
-  volatile int regenerate_interface_table;
-
   /* flag for JSON output format */
   u8 json_output;
 
@@ -220,12 +213,12 @@ typedef struct vat_main_
 
   socket_client_main_t *socket_client_main;
   u8 *socket_name;
+  /* exchange the messages through the api socket, not the memfd region */
+  u8 no_memfd;
 
   elog_main_t elog_main;
 
   struct vat_registered_features_t *feature_function_registrations;
-
-  int (*api_sw_interface_dump) (struct vat_main_ *);
 
   /* Convenience */
   vlib_main_t *vlib_main;
@@ -237,9 +230,16 @@ void vat_suspend (vlib_main_t * vm, f64 interval);
 f64 vat_time_now (vat_main_t * vam);
 void errmsg (char *fmt, ...);
 void vat_api_hookup (vat_main_t * vam);
-int api_sw_interface_dump (vat_main_t * vam);
 void do_one_file (vat_main_t * vam);
 int exec (vat_main_t * vam);
+
+/* API messages, from the descriptions which VPP has */
+int vat_api_msg_init (vat_main_t *vam);
+int vat_api_msg_exists (const char *name);
+u8 **vat_api_msg_add_names (vat_main_t *vam, u8 **names);
+int vat_api_msg_call (vat_main_t *vam, const char *name);
+void vat_api_msg_help (vat_main_t *vam, const char *name);
+int vat_api_msg_send_and_wait (vat_main_t *vam, const void *msg, u32 len);
 
 /* Plugin API library functions */
 extern char *vat_plugin_path;
@@ -257,14 +257,10 @@ u8 *format_ip46_address (u8 * s, va_list * args);
 u8 *format_ethernet_address (u8 * s, va_list * args);
 
 int vat_socket_connect (vat_main_t * vam);
+int vat_sock_init_shm (vat_main_t *vam);
 
-#if VPP_API_TEST_BUILTIN
-#define print api_cli_output
-void api_cli_output (void *, const char *fmt, ...);
-#else
 #define print fformat_append_cr
 void fformat_append_cr (FILE *, const char *fmt, ...);
-#endif
 
 
 typedef clib_error_t *(vat_feature_function_t) (vat_main_t * vam);
@@ -290,7 +286,6 @@ static void __vlib_add_config_function_##x (void)                      \
     .function = x,						       \
    }
 
-#if VPP_API_TEST_BUILTIN == 0
 static_always_inline uword
 api_unformat_sw_if_index (unformat_input_t *input, va_list *args)
 {
@@ -308,6 +303,5 @@ api_unformat_sw_if_index (unformat_input_t *input, va_list *args)
   *result = p[0];
   return 1;
 }
-#endif /* VPP_API_TEST_BUILTIN */
 
 #endif /* __included_vat_h__ */

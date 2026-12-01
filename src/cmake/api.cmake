@@ -1,4 +1,4 @@
-# Copyright (c) 2018 Cisco and/or its affiliates.
+# Copyright (c) 2018-2026 Cisco and/or its affiliates.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at:
@@ -36,13 +36,10 @@ function(vpp_generate_api_c_header file)
 
   set(OUTPUT_HEADERS
     "${CMAKE_CURRENT_BINARY_DIR}/${file}.h"
-    "${CMAKE_CURRENT_BINARY_DIR}/${file}_fromjson.h"
-    "${CMAKE_CURRENT_BINARY_DIR}/${file}_tojson.h"
     "${CMAKE_CURRENT_BINARY_DIR}/${file}_enum.h"
     "${CMAKE_CURRENT_BINARY_DIR}/${file}_types.h"
     "${CMAKE_CURRENT_BINARY_DIR}/${file}.c"
-    "${CMAKE_CURRENT_BINARY_DIR}/${file}_test.c"
-    "${CMAKE_CURRENT_BINARY_DIR}/${file}_test2.c"
+    "${CMAKE_CURRENT_BINARY_DIR}/${file}_desc.c"
   )
 
   get_filename_component(barename ${file} NAME)
@@ -93,11 +90,14 @@ function(vpp_generate_api_json_header file dir component)
     DEPENDS ${VPP_APIGEN} ${CMAKE_CURRENT_SOURCE_DIR}/${file}
     COMMENT "Generating API header ${output_name}"
   )
-  install(
-    FILES ${output_name}
-    DESTINATION ${CMAKE_INSTALL_DATADIR}/vpp/api/${dir}/
-    COMPONENT ${component}
-  )
+  # without a component the file is not installed
+  if(NOT "${component}" STREQUAL "")
+    install(
+      FILES ${output_name}
+      DESTINATION ${CMAKE_INSTALL_DATADIR}/vpp/api/${dir}/
+      COMPONENT ${component}
+    )
+  endif()
 endfunction()
 
 ##############################################################################
@@ -177,7 +177,15 @@ function(vpp_add_api_files name dir component)
   set(target ${name}_api_headers)
   file(RELATIVE_PATH rpath ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
   foreach(file ${ARGN})
-    vpp_generate_api_header (${file} ${dir} ${component})
+    # a file can be listed by more than one library, which compile its
+    # generated code, but it is generated only once
+    get_filename_component(abs_file ${file} ABSOLUTE)
+    set(generated "vpp_api_generated:${abs_file}")
+    get_property(done GLOBAL PROPERTY "${generated}")
+    if(NOT done)
+      vpp_generate_api_header (${file} ${dir} ${component})
+      set_property(GLOBAL PROPERTY "${generated}" TRUE)
+    endif()
     # Basic api headers get installed in a subdirectory according to
     # their component name, but vapi is expected to be found directly under
     # "vapi". Both by in-source components (e.g. vpp-api/vapi/vapi.c), and
@@ -199,7 +207,7 @@ function(vpp_add_api_files name dir component)
 endfunction()
 
 add_custom_target(api_headers
-  DEPENDS vlibmemory_api_headers vnet_api_headers vpp_api_headers vlib_api_headers
+  DEPENDS vlibapi_api_headers vnet_api_headers vpp_api_headers vlib_api_headers
 )
 add_custom_target(vapi_headers
 )

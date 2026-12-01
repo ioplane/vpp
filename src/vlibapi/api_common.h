@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2009-2015 Cisco and/or its affiliates.
+ * Copyright (c) 2009-2026 Cisco and/or its affiliates.
  */
 
 /*
@@ -16,7 +16,6 @@
 
 #include <vppinfra/clib_error.h>
 #include <vppinfra/elog.h>
-#include <vppinfra/cJSON.h>
 #include <vlibapi/api_types.h>
 #include <svm/svm_common.h>
 #include <svm/queue.h>
@@ -111,10 +110,6 @@ typedef struct
   void *handler;		/**< the message handler  */
   void *cleanup;		/**< non-default message cleanup handler */
   void *endian;			/**< message endian function  */
-  void *format_fn;		/**< message format function  */
-  void *tojson;			/**< binary to JSON convert function */
-  void *fromjson;		/**< JSON to binary convert function */
-  void *calc_size;		/**< message size calculation */
   int size;			/**< message size  */
   u32 traced : 1;		/**< is this message to be traced?  */
   u32 replay : 1;		/**< is this message to be replayed?  */
@@ -187,6 +182,9 @@ void *vl_msg_push_heap (void);
 void *vl_msg_push_heap_w_region (svm_region_t * vlib_rp);
 void vl_msg_pop_heap (void *oldheap);
 void vl_msg_pop_heap_w_region (svm_region_t * vlib_rp, void *oldheap);
+void vl_api_set_elog_main (elog_main_t *m);
+int vl_api_set_elog_trace_api_messages (int enable);
+int vl_api_get_elog_trace_api_messages (void);
 
 typedef clib_error_t *(vl_msg_api_init_function_t) (u32 client_index);
 
@@ -215,20 +213,8 @@ typedef struct
   /** Message name vector */
   const char *name;
 
-  /** Message format function */
-  format_function_t *format_fn;
-
-  /** Message convert function vector */
-  cJSON *(*tojson_handler) (void *);
-
-  /** Message convert function vector */
-  void *(*fromjson_handler) (cJSON *, int *);
-
   /** Message endian handler vector. */
   void (*endian_handler) (void *, bool to_net);
-
-  /** Message calc size function vector */
-  uword (*calc_size_func) (void *);
 
   /** trace size for sanity checking */
   int trace_size;
@@ -241,6 +227,9 @@ typedef struct
   u8 replay_allowed : 1; /**< This message can be replayed  */
 
 } vl_api_msg_data_t;
+
+struct vl_api_desc_file;
+struct vl_api_desc_type;
 
 /** API main structure, used by both vpp and binary API clients */
 typedef struct api_main_t
@@ -343,7 +332,7 @@ typedef struct api_main_t
 
   /** client message index hash table */
   uword *msg_index_by_name_and_crc;
-  /** plugin JSON representation vector table */
+  /** not used, plugins built with an older vppapigen still add to it */
   u8 **json_api_repr;
 
   /** api version list */
@@ -376,6 +365,13 @@ typedef struct api_main_t
     (struct api_main_t *, u32 id, int before_or_after);
   void (**perf_counter_cbs_tmp)
     (struct api_main_t *, u32 id, int before_or_after);
+
+  /** registered API descriptors, see api_desc.h */
+  const struct vl_api_desc_file **desc_files;
+  /** message descriptors by message id */
+  struct vl_api_desc_msg *desc_by_msg_id;
+  /* what the byte order conversion of each message does, built when it is used */
+  void **desc_endian_plans;
 
 } api_main_t;
 

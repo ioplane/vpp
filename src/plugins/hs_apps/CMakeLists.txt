@@ -47,7 +47,7 @@ if(VPP_BUILD_HS_SAPI_APPS)
     sapi/vpp_echo_proto_quic.c
     sapi/vpp_echo_proto_tcp.c
     sapi/vpp_echo_proto_udp.c
-    LINK_LIBRARIES vlibmemoryclient svm vppinfra pthread m rt
+    LINK_LIBRARIES vlibapi svm vppinfra pthread m rt
     DEPENDS api_headers
   )
 endif(VPP_BUILD_HS_SAPI_APPS)
@@ -75,6 +75,11 @@ if(VPP_BUILD_VCL_TESTS)
   )
 
   add_vpp_test(vcl_cfg_test SOURCES "vcl/vcl_cfg_test.c"
+    LINK_LIBRARIES vppcom pthread ${EPOLL_LIB}
+    NO_INSTALL
+  )
+
+  add_vpp_test(vcl_test_app SOURCES "vcl/vcl_test_app.c"
     LINK_LIBRARIES vppcom pthread ${EPOLL_LIB}
     NO_INSTALL
   )

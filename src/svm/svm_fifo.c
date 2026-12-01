@@ -394,7 +394,7 @@ svm_fifo_init (svm_fifo_t * f, u32 size)
 
   f->shr->size = size;
   f->ooos_list_head = OOO_SEGMENT_INVALID_INDEX;
-  f->segment_index = SVM_FIFO_INVALID_INDEX;
+  f->segment_handle = ~0ULL;
   f->refcnt = 1;
   f->shr->head = f->shr->tail = f->flags = 0;
   f->shr->head_chunk = f->shr->tail_chunk = f->shr->start_chunk;
@@ -1825,6 +1825,7 @@ svm_fifo_replay (u8 * s, svm_fifo_t * f, u8 no_read, u8 verbose)
     }
 
   s = format (s, "result: %U", format_svm_fifo, placeholder_fifo, 1);
+  vec_free (data);
 
   return s;
 }
@@ -1862,9 +1863,8 @@ format_svm_fifo (u8 * s, va_list * args)
   s = format (s, "cursize %u nitems %u has_event %d want_deq %d has_deq %d\n",
 	      svm_fifo_max_dequeue (f), f->shr->size, f->signals->has_event,
 	      f->signals->want_deq_ntf, f->signals->has_deq_ntf);
-  s = format (s, "%Uhead %u tail %u segment manager %u min_alloc %u\n",
-	      format_white_space, indent, f->shr->head, f->shr->tail,
-	      f->segment_manager, f->shr->min_alloc);
+  s = format (s, "%Uhead %u tail %u segment 0x%lx min_alloc %u\n", format_white_space, indent,
+	      f->shr->head, f->shr->tail, f->segment_handle, f->shr->min_alloc);
 
   if (verbose > 1)
     s = format (s, "%Uvpp session %d thread %d app session %d thread %d\n",
@@ -1877,7 +1877,7 @@ format_svm_fifo (u8 * s, va_list * args)
       s = format (s, "%Uooo pool %d active elts\n", format_white_space, indent,
 		  pool_elts (f->ooo_segments));
       if (svm_fifo_has_ooo_data (f))
-	s = format (s, " %U", format_ooo_list, f, indent, verbose);
+	s = format (s, " %U", format_ooo_list, f, indent);
     }
   return s;
 }

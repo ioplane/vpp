@@ -11,6 +11,7 @@
 #include <vlib/unix/unix.h>
 #include <vnet/crypto/crypto.h>
 #include <unittest/crypto/crypto.h>
+#include <unittest/crypto_test.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -134,18 +135,6 @@ static_always_inline int
 crypto_test_reg_matches_alg (crypto_test_main_t *tm, unittest_crypto_test_registration_t *r)
 {
   return tm->has_alg_filter == 0 || r->alg == tm->alg;
-}
-
-static_always_inline vnet_crypto_op_type_t
-crypto_test_first_op_type (vnet_crypto_alg_t alg)
-{
-  int i;
-
-  for (i = 0; i < VNET_CRYPTO_OP_N_TYPES; i++)
-    if (vnet_crypto_alg_has_op_type (alg, i))
-      return i;
-
-  return VNET_CRYPTO_OP_N_TYPES;
 }
 
 static_always_inline int
@@ -1088,7 +1077,7 @@ crypto_test_append_buffer_chunks (vnet_crypto_op_chunk_t **chunks, u8 *data, u32
     }
 }
 
-static vnet_crypto_ctx_t *
+vnet_crypto_ctx_t *
 crypto_test_ctx_add_data (vlib_main_t *vm, vnet_crypto_engine_id_t engine, vnet_crypto_alg_t alg,
 			  const u8 *key_data, u16 key_len, u8 is_async)
 {
@@ -1122,13 +1111,10 @@ crypto_test_ctx_add_data (vlib_main_t *vm, vnet_crypto_engine_id_t engine, vnet_
 	}
     }
 
-  if (is_async)
-    vnet_crypto_ctx_set_engine (ctx, VNET_CRYPTO_HANDLER_TYPE_ASYNC, engine);
-  else
-    {
-      vnet_crypto_ctx_set_engine (ctx, VNET_CRYPTO_HANDLER_TYPE_SIMPLE, engine);
-      vnet_crypto_ctx_set_engine (ctx, VNET_CRYPTO_HANDLER_TYPE_CHAINED, engine);
-    }
+  for (vnet_crypto_handler_type_t t = 0; t < VNET_CRYPTO_HANDLER_N_TYPES; t++)
+    if ((t == VNET_CRYPTO_HANDLER_TYPE_ASYNC) == (is_async != 0) &&
+	vnet_crypto_ctx_get_engine (ctx, t) != engine)
+      vnet_crypto_ctx_set_engine (ctx, t, engine);
 
   return ctx;
 }
@@ -1140,7 +1126,7 @@ crypto_test_key_add (vlib_main_t *vm, vnet_crypto_engine_id_t engine,
   return crypto_test_ctx_add_data (vm, engine, r->alg, r->key.data, r->key.length, 0);
 }
 
-static int
+int
 crypto_test_alg_has_fixed_auth_len (vnet_crypto_alg_t alg)
 {
   if (crypto_main.algs[alg].alg_type == VNET_CRYPTO_ALG_T_AEAD)
@@ -1160,7 +1146,7 @@ crypto_test_alg_has_fixed_auth_len (vnet_crypto_alg_t alg)
     }
 }
 
-static int
+int
 crypto_test_alg_has_fixed_aad_len (vnet_crypto_alg_t alg)
 {
   vnet_crypto_alg_data_t *ad = crypto_main.algs + alg;
@@ -1946,11 +1932,6 @@ done:
   return err;
 }
 
-typedef struct
-{
-  vnet_crypto_async_frame_t *frame;
-} crypto_test_async_result_t;
-
 static int
 crypto_test_engine_has_async_rows (crypto_test_result_row_t *rows, vnet_crypto_engine_id_t engine)
 {
@@ -1958,7 +1939,7 @@ crypto_test_engine_has_async_rows (crypto_test_result_row_t *rows, vnet_crypto_e
   vnet_crypto_engine_t *e = vec_elt_at_index (cm->engines, engine);
   crypto_test_result_row_t *row;
 
-  if (e->dequeue_handler == 0)
+  if (e->deq_node_index == ~0)
     return 0;
 
   vec_foreach (row, rows)
@@ -1997,42 +1978,95 @@ crypto_test_async_result_table_init (crypto_test_result_table_t *rt, crypto_test
   vec_free (regs);
 }
 
-static clib_error_t *
-crypto_test_wait_for_async_frame (vlib_main_t *vm, vnet_crypto_engine_id_t engine,
-				  crypto_test_async_result_t *result)
+VLIB_NODE_FN (crypto_test_async_post_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  vnet_crypto_main_t *cm = &crypto_main;
-  vlib_thread_main_t *tm = vlib_get_thread_main ();
-  vnet_crypto_engine_t *e = vec_elt_at_index (cm->engines, engine);
-  f64 deadline = clib_time_now (&vm->clib_time) + 1.0;
-  u32 i;
+  crypto_test_main_t *tm = &crypto_test_main;
+  vnet_crypto_frame_scalar_data_t *sd = vlib_frame_scalar_args (frame);
+  u32 *bi = vlib_frame_vector_args (frame);
 
-  if (e->dequeue_handler == 0)
-    return clib_error_return (0, "engine '%s' has no async dequeue handler", e->name);
+  tm->async_n_failed += vnet_crypto_frame_n_failures (sd);
 
-  while (clib_time_now (&vm->clib_time) < deadline)
+  vec_add (tm->async_done, bi, frame->n_vectors);
+  if (tm->async_n_expected)
+    vlib_process_signal_event (vm, tm->async_process_node_index, 0, 0);
+
+  return frame->n_vectors;
+}
+
+VLIB_REGISTER_NODE (crypto_test_async_post_node) = {
+  .name = "crypto-test-async-post",
+  .vector_size = sizeof (u32),
+  .scalar_size = sizeof (vnet_crypto_frame_scalar_data_t),
+  .aux_size = sizeof (vnet_crypto_ctx_t *),
+};
+
+clib_error_t *
+crypto_test_async_run (vlib_main_t *vm, crypto_test_main_t *tm, vnet_crypto_engine_id_t engine,
+		       vnet_crypto_op_type_t type, u32 *buffers, vnet_crypto_ctx_t **ctxs, u32 n,
+		       u32 elts_per_frame, u64 *n_errors)
+{
+  vnet_crypto_engine_t *e = vec_elt_at_index (crypto_main.engines, engine);
+  u32 enq_node_index = vlib_get_node_by_name (vm, (u8 *) "crypto-enq")->index;
+  f64 deadline = vlib_time_now (vm) + 1.0;
+  u32 n_submitted = 0;
+
+  if (e->ops[ctxs[0]->alg][type].handlers[VNET_CRYPTO_HANDLER_TYPE_ASYNC] == 0)
+    return clib_error_return (0, "engine '%s' has no enqueue node", e->name);
+
+  if (tm->async_post_next_index == 0)
     {
-      for (i = 0; i < tm->n_vlib_mains; i++)
+      tm->async_post_next_index = vnet_crypto_register_post_node (vm, "crypto-test-async-post");
+      if (tm->async_post_next_index == ~0)
 	{
-	  vlib_main_t *ovm = vlib_get_main_by_index (i);
-	  clib_thread_index_t enqueue_thread_idx = CLIB_INVALID_THREAD_INDEX;
-	  u32 n_elts = 0;
-	  vnet_crypto_async_frame_t *frame;
-
-	  frame = e->dequeue_handler (ovm, &n_elts, &enqueue_thread_idx);
-	  if (frame == 0)
-	    continue;
-
-	  *result = (crypto_test_async_result_t){
-	    .frame = frame,
-	  };
-	  return 0;
+	  tm->async_post_next_index = 0;
+	  return clib_error_return (0, "crypto post node registration failed");
 	}
-
-      vlib_process_wait_for_event_or_clock (vm, 10e-3);
     }
 
-  return clib_error_return (0, "async frame timeout");
+  vec_reset_length (tm->async_done);
+  tm->async_process_node_index = vlib_get_current_process_node_index (vm);
+  tm->async_n_expected = n;
+  tm->async_n_failed = 0;
+
+  while (1)
+    {
+      *n_errors = tm->async_n_failed;
+      if (vec_len (tm->async_done) >= n)
+	break;
+
+      while (n_submitted < n)
+	{
+	  u32 n_vectors = clib_min (elts_per_frame, n - n_submitted);
+	  vlib_frame_t *f = vlib_get_frame_to_node (vm, enq_node_index);
+
+	  f->n_vectors = n_vectors;
+	  clib_memcpy_fast (vlib_frame_vector_args (f), buffers + n_submitted,
+			    n_vectors * sizeof (u32));
+	  clib_memcpy_fast (vlib_frame_aux_args (f), ctxs + n_submitted,
+			    n_vectors * sizeof (ctxs[0]));
+	  *(vnet_crypto_enq_scalar_data_t *) vlib_frame_scalar_args (f) =
+	    (vnet_crypto_enq_scalar_data_t) {
+	      .next_node_index = tm->async_post_next_index,
+	      .op_type = type,
+	    };
+	  vlib_put_frame_to_node (vm, enq_node_index, f);
+	  n_submitted += n_vectors;
+	}
+
+      if (vlib_time_now (vm) > deadline)
+	{
+	  tm->async_n_expected = 0;
+	  return clib_error_return (0, "timeout, %u of %u buffers completed",
+				    vec_len (tm->async_done), n);
+	}
+
+      vlib_process_wait_for_event_or_clock (vm, 1e-3);
+      vlib_process_get_events (vm, 0);
+    }
+
+  tm->async_n_expected = 0;
+  return 0;
 }
 
 static_always_inline u32
@@ -2118,13 +2152,8 @@ test_crypto_async_case (vlib_main_t *vm, crypto_test_main_t *tm,
 			vnet_crypto_op_type_t op_type, u8 is_chained,
 			crypto_test_result_t *test_result)
 {
-  vlib_main_t *async_vm;
   vnet_crypto_main_t *cm = &crypto_main;
   vnet_crypto_alg_data_t *ad = cm->algs + r->alg;
-  vlib_node_t *enq_node;
-  vlib_node_runtime_t *enq_rt;
-  vlib_frame_t *enq_frame = 0;
-  u32 post_next_index;
   char *engine_name = vec_elt_at_index (cm->engines, engine)->name;
   unittest_crypto_test_data_t *input = 0;
   unittest_crypto_test_data_t *output = 0;
@@ -2142,23 +2171,15 @@ test_crypto_async_case (vlib_main_t *vm, crypto_test_main_t *tm,
   u8 *aad = 0;
   u8 *iv = 0;
   u8 *tag = 0;
-  u8 enqueued = 0;
+  u8 enqueued = 0, completed = 0;
   vnet_crypto_ctx_t **ctxs = 0;
-  crypto_test_async_result_t result = {};
+  u64 n_errors = 0;
   clib_error_t *rv = 0;
   char *mismatch = 0;
   u32 fail_idx = ~0;
   u32 aad_len = 0, i;
 
   *test_result = CRYPTO_TEST_RESULT_FAIL;
-  async_vm = vlib_num_workers () > 0 ? vlib_get_main_by_index (1) : vm;
-  enq_node = vlib_get_node_by_name (async_vm, (u8 *) "crypto-enq");
-  if (enq_node == 0)
-    return clib_error_return (0, "crypto-enq node not found");
-  enq_rt = vlib_node_get_runtime (async_vm, enq_node->index);
-  post_next_index = vnet_crypto_register_post_node (vm, "error-drop");
-  if (post_next_index == ~0)
-    return clib_error_return (0, "crypto post node registration failed");
 
   switch (op_type)
     {
@@ -2197,11 +2218,11 @@ test_crypto_async_case (vlib_main_t *vm, crypto_test_main_t *tm,
     return clib_error_return (0, "buffer headroom too small for async test");
 
   n_buffers = is_chained ? crypto_test_async_chunk_count (input->length) : 1;
-  n_elts = tm->elts_per_frame;
+  n_elts = tm->elts_per_frame ? tm->elts_per_frame : 31;
   total_buffers = n_buffers * n_elts;
 
-  if (n_elts == 0 || n_elts > VNET_CRYPTO_FRAME_SIZE)
-    return clib_error_return (0, "elts-per-frame must be in range 1..%u", VNET_CRYPTO_FRAME_SIZE);
+  if (n_elts == 0 || n_elts > VLIB_FRAME_SIZE)
+    return clib_error_return (0, "elts-per-frame must be in range 1..%u", VLIB_FRAME_SIZE);
 
   vec_validate_aligned (buffer_indices, total_buffers - 1, CLIB_CACHE_LINE_BYTES);
   vec_validate_aligned (head_indices, n_elts - 1, CLIB_CACHE_LINE_BYTES);
@@ -2214,13 +2235,6 @@ test_crypto_async_case (vlib_main_t *vm, crypto_test_main_t *tm,
       return clib_error_return (0, "buffer alloc failure");
     }
 
-  enq_frame = vlib_get_frame_to_node (vm, enq_node->index);
-  if (enq_frame == 0)
-    {
-      rv = clib_error_return (0, "crypto-enq frame alloc failed");
-      goto done;
-    }
-
   vec_validate (ctxs, n_elts - 1);
 
   for (i = 0; i < n_elts; i++)
@@ -2228,7 +2242,7 @@ test_crypto_async_case (vlib_main_t *vm, crypto_test_main_t *tm,
       u8 is_hmac_check = 0;
       vnet_crypto_buffer_metadata_t *md;
 
-      ctxs[i] = crypto_test_ctx_add_data (async_vm, engine, r->alg, r->key.data, r->key.length, 1);
+      ctxs[i] = crypto_test_ctx_add_data (vm, engine, r->alg, r->key.data, r->key.length, 1);
       if (ctxs[i] == 0)
 	{
 	  rv = clib_error_return (0, "key add failed");
@@ -2277,51 +2291,18 @@ test_crypto_async_case (vlib_main_t *vm, crypto_test_main_t *tm,
       };
     }
 
-  {
-    u32 *to = vlib_frame_vector_args (enq_frame);
-    vnet_crypto_ctx_t **aux = vlib_frame_aux_args (enq_frame);
-    vnet_crypto_deq_scalar_data_t *scalar = vlib_frame_scalar_args (enq_frame);
-
-    enq_frame->n_vectors = n_elts;
-    clib_memcpy_fast (to, head_indices, n_elts * sizeof (head_indices[0]));
-    clib_memcpy_fast (aux, ctxs, n_elts * sizeof (ctxs[0]));
-    *scalar = (vnet_crypto_deq_scalar_data_t){
-      .next_node_index = post_next_index,
-      .op_type = op_type,
-    };
-    enq_rt->function (async_vm, enq_rt, enq_frame);
-    enqueued = 1;
-  }
-
-  rv = crypto_test_wait_for_async_frame (vm, engine, &result);
+  rv =
+    crypto_test_async_run (vm, tm, engine, op_type, head_indices, ctxs, n_elts, n_elts, &n_errors);
+  enqueued = 1;
   if (rv)
     goto done;
+  completed = 1;
 
-  if (result.frame->n_elts != n_elts)
+  if (n_errors)
     {
-      log_err (0, "%s %s %U-%U %s: frame elt count mismatch got %u expected %u", engine_name,
-	       r->name, format_crypto_op_type_short, op_type, format_vnet_crypto_alg, r->alg,
-	       is_chained ? "chained" : "simple", result.frame->n_elts, n_elts);
-      *test_result = CRYPTO_TEST_RESULT_ERROR;
-      goto done;
-    }
-
-  if (vnet_crypto_async_frame_bitmap_count_set_bits (result.frame->engine_error_bitmap))
-    {
-      log_err (0, "%s %s %U-%U %s: fail-engine-err %U", engine_name, r->name,
+      log_err (0, "%s %s %U-%U %s: %u of %u failed", engine_name, r->name,
 	       format_crypto_op_type_short, op_type, format_vnet_crypto_alg, r->alg,
-	       is_chained ? "chained" : "simple", format_uword_bitmap,
-	       result.frame->engine_error_bitmap);
-      *test_result = CRYPTO_TEST_RESULT_ERROR;
-      goto done;
-    }
-
-  if (vnet_crypto_async_frame_bitmap_count_set_bits (result.frame->bad_hmac_bitmap))
-    {
-      log_err (0, "%s %s %U-%U %s: fail-bad-hmac %U", engine_name, r->name,
-	       format_crypto_op_type_short, op_type, format_vnet_crypto_alg, r->alg,
-	       is_chained ? "chained" : "simple", format_uword_bitmap,
-	       result.frame->bad_hmac_bitmap);
+	       is_chained ? "chained" : "simple", n_errors, n_elts);
       *test_result = CRYPTO_TEST_RESULT_FAIL;
       goto done;
     }
@@ -2377,15 +2358,9 @@ test_crypto_async_case (vlib_main_t *vm, crypto_test_main_t *tm,
   *test_result = CRYPTO_TEST_RESULT_OK;
 
 done:
-  if (result.frame)
-    {
-      vnet_crypto_thread_t *ct = crypto_main.threads + result.frame->enqueue_thread_index;
-
-      pool_put (ct->frame_pool, result.frame);
-    }
-  if (enq_frame)
-    vlib_frame_free (vm, enq_frame);
-  if (n_alloc && (!enqueued || result.frame))
+  if (completed)
+    vlib_buffer_free (vm, tm->async_done, vec_len (tm->async_done));
+  else if (n_alloc && !enqueued)
     {
       if (is_chained)
 	vlib_buffer_free (vm, head_indices, n_elts);
@@ -2393,8 +2368,8 @@ done:
 	vlib_buffer_free (vm, buffer_indices, n_alloc);
     }
   vec_foreach_index (i, ctxs)
-    if (ctxs[i] && (result.frame || !enqueued))
-      vnet_crypto_ctx_destroy (async_vm, ctxs[i]);
+    if (ctxs[i] && (completed || !enqueued))
+      vnet_crypto_ctx_destroy (vm, ctxs[i]);
   vec_free (head_indices);
   vec_free (ctxs);
   vec_free (buffer_indices);
@@ -2433,7 +2408,7 @@ test_crypto_async_engine (vlib_main_t *vm, crypto_test_main_t *tm, vnet_crypto_e
 	  if (!crypto_test_reg_has_op_type (r, i) || !vnet_crypto_alg_has_op_type (r->alg, i))
 	    continue;
 
-	  if (vec_elt_at_index (crypto_main.engines, engine)->dequeue_handler == 0 ||
+	  if (vec_elt_at_index (crypto_main.engines, engine)->deq_node_index == ~0 ||
 	      vec_elt_at_index (crypto_main.engines, engine)
 		  ->ops[r->alg][i]
 		  .handlers[VNET_CRYPTO_HANDLER_TYPE_ASYNC] == 0)
@@ -2485,11 +2460,8 @@ static clib_error_t *
 test_crypto_async (vlib_main_t *vm, crypto_test_main_t *tm)
 {
   clib_error_t *err = 0;
-  vlib_thread_main_t *vtm = vlib_get_thread_main ();
   crypto_test_result_table_t results;
   vnet_crypto_engine_id_t engine = VNET_CRYPTO_ENGINE_ID_NONE;
-  vlib_node_state_t *node_states = 0;
-  u32 i;
 
   if (tm->engine)
     {
@@ -2499,20 +2471,7 @@ test_crypto_async (vlib_main_t *vm, crypto_test_main_t *tm)
     }
 
   crypto_test_async_result_table_init (&results, tm);
-  vec_validate (node_states, vtm->n_vlib_mains - 1);
-  vec_foreach_index (i, node_states)
-    {
-      vlib_main_t *ovm = vlib_get_main_by_index (i);
-      vlib_node_t *n = vlib_get_node (ovm, crypto_main.crypto_node_index);
-
-      node_states[i] = n->state;
-      vlib_node_set_state (ovm, crypto_main.crypto_node_index, VLIB_NODE_STATE_DISABLED);
-    }
-
   err = crypto_test_run_engines (vm, tm, engine, &results, test_crypto_async_engine);
-
-  vec_foreach_index (i, node_states)
-    vlib_node_set_state (vlib_get_main_by_index (i), crypto_main.crypto_node_index, node_states[i]);
 
   if (tm->quiet)
     vlib_cli_output (vm, "%s", crypto_test_has_failures (&results) ? "FAIL" : "OK");
@@ -2523,280 +2482,7 @@ test_crypto_async (vlib_main_t *vm, crypto_test_main_t *tm)
       crypto_test_summary_table_print (vm, &results, "Async Test Execution Summary");
     }
 
-  vec_free (node_states);
   crypto_test_result_table_free (&results);
-  return err;
-}
-
-static clib_error_t *
-test_crypto_perf (vlib_main_t * vm, crypto_test_main_t * tm)
-{
-  vnet_crypto_main_t *cm = &crypto_main;
-  clib_error_t *err = 0;
-  vnet_crypto_engine_id_t engine = VNET_CRYPTO_ENGINE_ID_INVALID;
-  u32 n_buffers, n_alloc = 0, warmup_rounds, rounds;
-  u32 *buffer_indices = 0;
-  vnet_crypto_op_t *ops1 = 0, *ops2 = 0, *op1, *op2;
-  vnet_crypto_alg_data_t *ad = cm->algs + tm->alg;
-  vnet_crypto_ctx_t *ctx = 0;
-  u16 combined_crypto_key_len = 0;
-  u32 key_sz = 0;
-  u8 combined_digest_len = 0;
-  int is_combined_alg = 0;
-  u8 key_data[128];
-  int buffer_size = vlib_buffer_get_default_data_size (vm);
-  u64 seed = clib_cpu_time_now ();
-  u64 t0[5], t1[5], t2[5];
-  u64 payload_bytes =
-    0; /* total payload bytes per round (not doubled for multi-pass) */
-  int i, j;
-
-  if (tm->buffer_size > buffer_size)
-    return clib_error_return (0, "buffer size must be <= %u", buffer_size);
-
-  if (tm->engine)
-    {
-      engine = vnet_crypto_get_engine_index_by_name ("%s", tm->engine);
-      if (engine == VNET_CRYPTO_ENGINE_ID_INVALID)
-	return clib_error_return (0, "unknown engine '%s'", tm->engine);
-    }
-
-  rounds = tm->rounds ? tm->rounds : 100;
-  n_buffers = tm->n_buffers ? tm->n_buffers : 256;
-  buffer_size = tm->buffer_size ? tm->buffer_size : 2048;
-  warmup_rounds = tm->warmup_rounds ? tm->warmup_rounds : 100;
-
-  if (buffer_size > vlib_buffer_get_default_data_size (vm))
-    return clib_error_return (0, "buffer size too big");
-
-  vec_validate_aligned (buffer_indices, n_buffers - 1, CLIB_CACHE_LINE_BYTES);
-  vec_validate_aligned (ops1, n_buffers - 1, CLIB_CACHE_LINE_BYTES);
-  vec_validate_aligned (ops2, n_buffers - 1, CLIB_CACHE_LINE_BYTES);
-
-  n_alloc = vlib_buffer_alloc (vm, buffer_indices, n_buffers);
-  if (n_alloc != n_buffers)
-    {
-      if (n_alloc)
-	vlib_buffer_free (vm, buffer_indices, n_alloc);
-      err = clib_error_return (0, "buffer alloc failure");
-      goto done;
-    }
-
-  vlib_cli_output (vm, "%U: n_buffers %u buffer-size %u rounds %u "
-		   "warmup-rounds %u",
-		   format_vnet_crypto_alg, tm->alg, n_buffers, buffer_size,
-		   rounds, warmup_rounds);
-  vlib_cli_output (vm, "   cpu-freq %.2f GHz",
-		   (f64) vm->clib_time.clocks_per_second * 1e-9);
-
-  vnet_crypto_op_type_t ot;
-
-  if (ad->alg_type == VNET_CRYPTO_ALG_T_COMBINED)
-    {
-      if (vnet_crypto_alg_has_op_type (tm->alg, VNET_CRYPTO_OP_TYPE_ENCRYPT) &&
-	  vnet_crypto_alg_has_op_type (tm->alg, VNET_CRYPTO_OP_TYPE_DECRYPT) && ad->cipher_key_len)
-	{
-	  combined_digest_len = ad->auth_len;
-	  if (combined_digest_len)
-	    {
-	      is_combined_alg = 1;
-	      combined_crypto_key_len = ad->cipher_key_len;
-	    }
-	}
-    }
-
-  /* Handle combined algorithms (crypto+integrity) */
-  if (is_combined_alg)
-    {
-      key_sz = combined_crypto_key_len + 32;
-    }
-  else
-    {
-      key_sz = cm->algs[tm->alg].cipher_key_len;
-      if (key_sz == 0)
-	key_sz = 32; /* Use 32 bytes for HMAC algorithms (0 key_len) */
-    }
-
-  for (i = 0; i < key_sz; i++)
-    key_data[i] = i;
-
-  if (tm->engine)
-    ctx = crypto_test_ctx_add_data (vm, engine, tm->alg, key_data, key_sz, 0);
-  else if (is_combined_alg)
-    {
-      ctx = vnet_crypto_ctx_create (tm->alg);
-      if (ctx && (!vnet_crypto_ctx_set_cipher_key (ctx, key_data, combined_crypto_key_len) ||
-		  !vnet_crypto_ctx_set_auth_key (ctx, key_data + combined_crypto_key_len,
-						 key_sz - combined_crypto_key_len)))
-	{
-	  vnet_crypto_ctx_destroy (vm, ctx);
-	  ctx = 0;
-	}
-    }
-  else
-    {
-      ctx = vnet_crypto_ctx_create (tm->alg);
-      if (ctx && ((ad->alg_type == VNET_CRYPTO_ALG_T_AUTH &&
-		   !vnet_crypto_ctx_set_auth_key (ctx, key_data, key_sz)) ||
-		  (ad->alg_type != VNET_CRYPTO_ALG_T_AUTH &&
-		   !vnet_crypto_ctx_set_cipher_key (ctx, key_data, key_sz))))
-	{
-	  vnet_crypto_ctx_destroy (vm, ctx);
-	  ctx = 0;
-	}
-    }
-
-  if (ctx == 0)
-    {
-      err = clib_error_return (0, "ctx create failed");
-      goto done;
-    }
-
-  ot = crypto_test_first_op_type (tm->alg);
-  if (ot == VNET_CRYPTO_OP_N_TYPES)
-    goto done;
-
-  for (i = 0; i < n_buffers; i++)
-    {
-      vlib_buffer_t *b = vlib_get_buffer (vm, buffer_indices[i]);
-      op1 = ops1 + i;
-      op2 = ops2 + i;
-
-      switch (ot)
-	{
-	case VNET_CRYPTO_OP_TYPE_ENCRYPT:
-	case VNET_CRYPTO_OP_TYPE_DECRYPT:
-	  vnet_crypto_op_init (ctx, op1);
-	  vnet_crypto_op_init (ctx, op2);
-	  op1->type = VNET_CRYPTO_OP_TYPE_ENCRYPT;
-	  op2->type = VNET_CRYPTO_OP_TYPE_DECRYPT;
-	  op1->src = op2->src = op1->dst = op2->dst = b->data;
-	  op1->iv = op2->iv = b->data - 64;
-
-	  if (is_combined_alg)
-	    {
-	      /* For combined algorithms, both encrypt and decrypt operations
-	       * include integrity (HMAC) processing */
-	      op1->auth_src = op2->auth_src = b->data;
-	      op1->auth_src_len = op2->auth_src_len = buffer_size;
-	      op1->auth = op2->auth = b->data - VLIB_BUFFER_PRE_DATA_SIZE;
-	      op1->auth_len = op2->auth_len = combined_digest_len;
-	      op2->flags |= VNET_CRYPTO_OP_FLAG_HMAC_CHECK;
-	    }
-	  else if (ad->alg_type == VNET_CRYPTO_ALG_T_AEAD)
-	    {
-	      op1->auth = op2->auth = b->data - 32;
-	      op1->aad = op2->aad = b->data - VLIB_BUFFER_PRE_DATA_SIZE;
-	      op1->aad_len = op2->aad_len = 64;
-	      op1->auth_len = op2->auth_len = 16;
-	    }
-
-	  op1->len = op2->len = buffer_size;
-	  break;
-	case VNET_CRYPTO_OP_TYPE_HMAC:
-	  vnet_crypto_op_init (ctx, op1);
-	  op1->type = VNET_CRYPTO_OP_TYPE_HMAC;
-	  op1->auth_src = b->data;
-	  op1->auth = b->data - VLIB_BUFFER_PRE_DATA_SIZE;
-	  op1->auth_len = 12;
-	  op1->auth_src_len = buffer_size;
-	  break;
-	default:
-	  return 0;
-	}
-
-      for (j = -VLIB_BUFFER_PRE_DATA_SIZE; j < buffer_size; j += 8)
-	*(u64 *) (b->data + j) = 1 + random_u64 (&seed);
-    }
-
-  for (i = 0; i < 5; i++)
-    {
-      for (j = 0; j < warmup_rounds; j++)
-	{
-	  if (tm->engine)
-	    vnet_crypto_process_ops (vm, ops1, 0, n_buffers);
-	  else
-	    vnet_crypto_process_ops (vm, ops1, 0, n_buffers);
-	  if (ot != VNET_CRYPTO_OP_TYPE_HMAC)
-	    {
-	      if (tm->engine)
-		vnet_crypto_process_ops (vm, ops2, 0, n_buffers);
-	      else
-		vnet_crypto_process_ops (vm, ops2, 0, n_buffers);
-	    }
-	}
-
-      t0[i] = clib_cpu_time_now ();
-      for (j = 0; j < rounds; j++)
-	{
-	  if (tm->engine)
-	    vnet_crypto_process_ops (vm, ops1, 0, n_buffers);
-	  else
-	    vnet_crypto_process_ops (vm, ops1, 0, n_buffers);
-	}
-      t1[i] = clib_cpu_time_now ();
-
-      if (ot != VNET_CRYPTO_OP_TYPE_HMAC)
-	{
-	  for (j = 0; j < rounds; j++)
-	    {
-	      if (tm->engine)
-		vnet_crypto_process_ops (vm, ops2, 0, n_buffers);
-	      else
-		vnet_crypto_process_ops (vm, ops2, 0, n_buffers);
-	    }
-	  t2[i] = clib_cpu_time_now ();
-	}
-    }
-
-  /* establish payload bytes once (cipher len or integ_len per buffer) */
-  payload_bytes = (u64) n_buffers * buffer_size;
-
-  for (i = 0; i < 5; i++)
-    {
-      f64 tpb1 = (f64) (t1[i] - t0[i]) / (payload_bytes * rounds);
-      f64 gbps1 = vm->clib_time.clocks_per_second * 1e-9 * 8 / tpb1;
-      f64 tpb2, gbps2;
-
-      if (ot != VNET_CRYPTO_OP_TYPE_HMAC)
-	{
-	  tpb2 = (f64) (t2[i] - t1[i]) / (payload_bytes * rounds);
-	  gbps2 = vm->clib_time.clocks_per_second * 1e-9 * 8 / tpb2;
-	  if (is_combined_alg)
-	    {
-	      /* For combined alg we measured encrypt(+hmac) and
-	       * decrypt(+hmac-check) separately */
-	      vlib_cli_output (
-		vm,
-		"%-2u: encrypt+hmac %.03f ticks/byte, %.02f Gbps; "
-		"decrypt+hmac %.03f ticks/byte, %.02f Gbps",
-		i + 1, tpb1, gbps1, tpb2, gbps2);
-	    }
-	  else
-	    {
-	      vlib_cli_output (vm,
-			       "%-2u: encrypt %.03f ticks/byte, %.02f Gbps; "
-			       "decrypt %.03f ticks/byte, %.02f Gbps",
-			       i + 1, tpb1, gbps1, tpb2, gbps2);
-	    }
-	}
-      else
-	{
-	  vlib_cli_output (vm, "%-2u: hash %.03f ticks/byte, %.02f Gbps\n",
-			   i + 1, tpb1, gbps1);
-	}
-    }
-
-done:
-  if (n_alloc)
-    vlib_buffer_free (vm, buffer_indices, n_alloc);
-
-  if (ctx)
-    vnet_crypto_ctx_destroy (vm, ctx);
-
-  vec_free (buffer_indices);
-  vec_free (ops1);
-  vec_free (ops2);
   return err;
 }
 
@@ -3059,10 +2745,11 @@ test_crypto_command_dispatch (vlib_main_t *vm, unformat_input_t *input, u8 force
 
   tr = tm->test_registrations;
   vec_free (tm->engine);
+  vec_free (tm->async_done);
+  clib_bitmap_free (tm->threads);
   memset (tm, 0, sizeof (crypto_test_main_t));
   tm->test_registrations = tr;
   tm->async = force_async;
-  tm->elts_per_frame = 31;
 
   while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
     {
@@ -3087,7 +2774,15 @@ test_crypto_command_dispatch (vlib_main_t *vm, unformat_input_t *input, u8 force
 	;
       else if (unformat (input, "warmup-rounds %u", &tm->warmup_rounds))
 	;
+      else if (unformat (input, "trace %u", &tm->trace_count))
+	;
+      else if (unformat (input, "warmup %f", &tm->warmup_time))
+	tm->warmup_time_set = 1;
       else if (unformat (input, "buffer-size %u", &tm->buffer_size))
+	;
+      else if (unformat (input, "max-in-flight %u", &tm->max_in_flight))
+	;
+      else if (unformat (input, "threads %U", unformat_bitmap_list, &tm->threads))
 	;
       else if (unformat (input, "elts-per-frame %u", &tm->elts_per_frame))
 	;
@@ -3100,11 +2795,7 @@ test_crypto_command_dispatch (vlib_main_t *vm, unformat_input_t *input, u8 force
     return test_crypto_leak_fn (vm);
 
   if (is_perf)
-    {
-      if (tm->async)
-	return clib_error_return (0, "'async' and 'perf' are mutually exclusive");
-      return test_crypto_perf (vm, tm);
-    }
+    return tm->async ? test_crypto_async_perf (vm, tm) : test_crypto_perf (vm, tm);
   else if (tm->async)
     return test_crypto_async (vm, tm);
   else
@@ -3120,7 +2811,8 @@ test_crypto_command_fn (vlib_main_t *vm, unformat_input_t *input,
 
 VLIB_CLI_COMMAND (test_crypto_command, static) = {
   .path = "test crypto",
-  .short_help = "test crypto [quiet|verbose] [async [engine <name>]] [perf <alg>]",
+  .short_help = "test crypto [quiet|verbose] [async] [engine <name>] [perf <alg>] "
+		"[threads <list>] [max-in-flight <n>] [warmup <seconds>] [trace <n>]",
   .function = test_crypto_command_fn,
   .is_mp_safe = 1,
 };

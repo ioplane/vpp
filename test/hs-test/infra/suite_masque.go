@@ -123,14 +123,18 @@ func (s *MasqueSuite) SetupSuite() {
 }
 
 func (s *MasqueSuite) SetupTest(serverExtraArgs ...string) {
+	s.SetupTestWithClientConfig(Stanza{}, serverExtraArgs...)
+}
+
+func (s *MasqueSuite) SetupTestWithClientConfig(clientConfig Stanza, serverExtraArgs ...string) {
 	s.ExpectedConnectTimeouts = 0
 	s.HstSuite.SetupTest()
 
 	var memoryConfig Stanza
-	memoryConfig.NewStanza("memory").Append("main-heap-size 2G")
+	memoryConfig.NewStanza("memory").Append("main-heap-size 2G").Close()
 
 	// vpp masque proxy client
-	clientVpp, err := s.Containers.VppClient.newVppInstance(s.Containers.VppClient.AllocatedCpus, memoryConfig)
+	clientVpp, err := s.Containers.VppClient.newVppInstance(s.Containers.VppClient.AllocatedCpus, memoryConfig, clientConfig)
 	AssertNotNil(clientVpp, fmt.Sprint(err))
 	AssertNil(clientVpp.Start())
 	err = clientVpp.CreateTap(s.Interfaces.Client, false, 1)
@@ -261,8 +265,8 @@ func (s *MasqueSuite) TeardownTest() {
 	}
 }
 
-// TAP flow steering can move an established TCP flow to another worker after
-// its Linux flow-cache entry expires. Skip affected cleanup/connect checks only.
+// TAP flow steering can move a TCP or UDP flow to another worker after its
+// Linux flow-cache entry expires. Skip affected cleanup/connect checks only.
 func (s *MasqueSuite) SkipIfWrongWorkerThread(reason string) {
 	for _, container := range []*Container{s.Containers.VppClient, s.Containers.VppServer} {
 		vpp := container.VppInstance
@@ -271,8 +275,12 @@ func (s *MasqueSuite) SkipIfWrongWorkerThread(reason string) {
 		}
 		for _, line := range strings.Split(vpp.Vppctl("show error"), "\n") {
 			fields := strings.Fields(line)
-			if len(fields) < 5 || (fields[1] != "tcp4-input" && fields[1] != "tcp6-input") ||
-				strings.Join(fields[2:5], " ") != "Wrong worker thread" {
+			if len(fields) < 5 || strings.Join(fields[2:5], " ") != "Wrong worker thread" {
+				continue
+			}
+			switch fields[1] {
+			case "tcp4-input", "tcp6-input", "udp4-input", "udp6-input":
+			default:
 				continue
 			}
 			count, err := strconv.ParseUint(fields[0], 10, 64)
@@ -327,14 +335,17 @@ func (s *MasqueSuite) ProxyClientConnect(proto, port string, extraArgs ...string
 	AssertEqual(connected, true, "client not connected to the server")
 }
 
+type nginxMasqueSettings struct {
+	LogPrefix  string
+	Address    string
+	Port       string
+	PortSsl    string
+	StatusPort string
+}
+
 func (s *MasqueSuite) StartNginxServer() {
 	AssertNil(s.Containers.NginxServer.Create())
-	nginxSettings := struct {
-		LogPrefix string
-		Address   string
-		Port      string
-		PortSsl   string
-	}{
+	nginxSettings := nginxMasqueSettings{
 		LogPrefix: s.Containers.NginxServer.Name,
 		Address:   s.NginxAddr(),
 		Port:      s.Ports.Nginx,

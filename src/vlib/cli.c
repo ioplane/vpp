@@ -1,26 +1,24 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT
- * Copyright (c) 2015 Cisco and/or its affiliates.
+ * Copyright (c) 2015-2026 Cisco and/or its affiliates.
  * Copyright (c) 2008 Eliot Dresselhaus
  */
 
 /* cli.c: command line interface */
 
 #include <vlib/vlib.h>
+#include <vlib/cli_decl.h>
 #include <vlib/stats/stats.h>
 #include <vlib/file.h>
 #include <vlib/unix/unix.h>
+#include <vlibapi/api.h>
 #include <vppinfra/callback.h>
 #include <vppinfra/cpu.h>
 #include <vppinfra/elog.h>
-#include <vppinfra/cJSON.h>
 #include <unistd.h>
 #include <ctype.h>
 
 /** \file src/vlib/cli.c Debug CLI Implementation
  */
-
-int vl_api_set_elog_trace_api_messages (int enable);
-int vl_api_get_elog_trace_api_messages (void);
 
 static void *current_traced_heap;
 
@@ -220,7 +218,7 @@ static vlib_cli_command_t *
 get_sub_command (vlib_cli_main_t * cm, vlib_cli_command_t * parent, u32 si)
 {
   vlib_cli_sub_command_t *s = vec_elt_at_index (parent->sub_commands, si);
-  return vec_elt_at_index (cm->commands, s->index);
+  return *vec_elt_at_index (cm->commands, s->index);
 }
 
 static uword
@@ -247,6 +245,19 @@ unformat_vlib_cli_sub_command (unformat_input_t * i, va_list * args)
 }
 
 static int
+vlib_cli_next_word_is_sub_command (vlib_cli_command_t *c, unformat_input_t *input)
+{
+  uword index = input->index, *match;
+  int rv;
+
+  match = vlib_cli_sub_command_match (c, input);
+  rv = clib_bitmap_count_set_bits (match) == 1 && isspace (input->buffer[input->index - 1]);
+  input->index = index;
+  clib_bitmap_free (match);
+  return rv;
+}
+
+static int
 vlib_cli_cmp_strings (void *a1, void *a2)
 {
   u8 *c1 = *(u8 **) a1;
@@ -255,8 +266,13 @@ vlib_cli_cmp_strings (void *a1, void *a2)
   return vec_cmp (c1, c2);
 }
 
-u8 **
-vlib_cli_get_possible_completions (u8 * str)
+/* Walks the command tree following the words of str. Returns the names
+ * which complete the last word (not owned). If a command with arguments is reached and
+ * its name is terminated by white space, *leaf is set to it and *rest to the
+ * remaining text (owned), the caller completes the arguments. parent is set
+ * to the command whose sub-commands are returned. */
+static u8 **
+vlib_cli_complete_path (u8 *str, vlib_cli_command_t **parent, vlib_cli_command_t **leaf, u8 **rest)
 {
   vlib_cli_command_t *c;
   vlib_cli_sub_command_t *sc;
@@ -267,7 +283,10 @@ vlib_cli_get_possible_completions (u8 * str)
   u8 **result = 0;
   unformat_input_t input;
   unformat_init_vector (&input, vec_dup (str));
-  c = vec_elt_at_index (vcm->commands, 0);
+  c = *vec_elt_at_index (vcm->commands, 0);
+  *parent = c;
+  *leaf = 0;
+  *rest = 0;
 
   /* remove trailing whitespace, except for one of them */
   while (vec_len (input.buffer) >= 2 &&
@@ -304,13 +323,29 @@ vlib_cli_get_possible_completions (u8 * str)
       /* unique match: try to step one subcommand level further */
       if (is_unique)
 	{
+	  index = clib_bitmap_first_set (match_bitmap);
+
+	  /* command with arguments followed by white space: complete them */
+	  if (input.index > 0 && isspace (input.buffer[input.index - 1]))
+	    {
+	      vlib_cli_command_t *next = get_sub_command (vcm, c, index);
+
+	      if (next->handler && !vlib_cli_next_word_is_sub_command (next, &input))
+		{
+		  u32 n = vec_len (input.buffer) - 1 - input.index;
+
+		  *leaf = next;
+		  vec_add (*rest, input.buffer + input.index, n);
+		  goto done;
+		}
+	    }
+
 	  /* stop if no more input */
 	  if (input.index >= vec_len (input.buffer) - 1)
 	    {
 	      break;
 	    }
 
-	  index = clib_bitmap_first_set (match_bitmap);
 	  c = get_sub_command (vcm, c, index);
 	  clib_bitmap_free (match_bitmap);
 	  continue;
@@ -338,6 +373,7 @@ vlib_cli_get_possible_completions (u8 * str)
   }
 
 done:
+  *parent = c;
   clib_bitmap_free (match_bitmap);
   unformat_free (&input);
 
@@ -346,12 +382,85 @@ done:
   return result;
 }
 
+u8 **
+vlib_cli_get_possible_completions (u8 *str)
+{
+  vlib_cli_command_t *parent, *leaf;
+  u8 **result, *rest;
+
+  result = vlib_cli_complete_path (str, &parent, &leaf, &rest);
+  vec_free (rest);
+  return result;
+}
+
+vlib_cli_completion_t *
+vlib_cli_get_completions (u8 *str)
+{
+  vlib_cli_command_t *parent, *leaf;
+  vlib_cli_completion_t *out = 0, *o;
+  u8 **names, **n, *rest;
+
+  names = vlib_cli_complete_path (str, &parent, &leaf, &rest);
+  if (leaf)
+    {
+      vlib_cli_sub_command_t *sc;
+      u32 start = 0, n = vec_len (rest);
+
+      cli_complete_args (((vlib_cli_command_t *) leaf->function_arg)->args, rest, &out);
+
+      /* a command with arguments can have legacy sub-commands */
+      while (start < n && isspace (rest[start]))
+	start++;
+      for (u32 i = start; i < n; i++)
+	if (isspace (rest[i]))
+	  goto no_sub_commands;
+
+      vec_foreach (sc, leaf->sub_commands)
+	{
+	  vlib_cli_command_t *sub =
+	    *vec_elt_at_index (vlib_get_global_main ()->cli_main.commands, sc->index);
+
+	  if (vec_len (sc->name) < n - start || memcmp (sc->name, rest + start, n - start))
+	    continue;
+	  vec_add2 (out, o, 1);
+	  o->text = format (0, "%v", sc->name);
+	  if (sub->short_help)
+	    o->help = format (0, "%s", sub->short_help);
+	}
+    no_sub_commands:;
+    }
+  vec_free (rest);
+
+  vec_foreach (n, names)
+    {
+      vlib_cli_sub_command_t *sc;
+      vlib_cli_command_t *sub = 0;
+
+      vec_foreach (sc, parent->sub_commands)
+	if (sc->name == *n)
+	  sub = *vec_elt_at_index (vlib_get_global_main ()->cli_main.commands, sc->index);
+
+      vec_add2 (out, o, 1);
+      o->text = format (0, "%v", *n);
+      if (sub && sub->short_help)
+	o->help = format (0, "%s", sub->short_help);
+    }
+  vec_free (names);
+  return out;
+}
+
 static u8 *
 format_vlib_cli_command_help (u8 * s, va_list * args)
 {
   vlib_cli_command_t *c = va_arg (*args, vlib_cli_command_t *);
   int is_long = va_arg (*args, int);
-  if (is_long && c->long_help)
+  if (is_long && c->handler)
+    {
+      vlib_cli_command_t *cmd = (vlib_cli_command_t *) c->function_arg;
+
+      s = format (s, "%U", format_cli_help, cmd->path, cmd->short_help, cmd->long_help, cmd->args);
+    }
+  else if (is_long && c->long_help)
     s = format (s, "%s", c->long_help);
   else if (c->short_help)
     s = format (s, "%s", c->short_help);
@@ -373,7 +482,7 @@ format_vlib_cli_path (u8 * s, va_list * args)
 static vlib_cli_command_t *
 all_subs (vlib_cli_main_t * cm, vlib_cli_command_t * subs, u32 command_index)
 {
-  vlib_cli_command_t *c = vec_elt_at_index (cm->commands, command_index);
+  vlib_cli_command_t *c = *vec_elt_at_index (cm->commands, command_index);
   vlib_cli_sub_command_t *sc;
 
   if (c->function)
@@ -415,7 +524,7 @@ vlib_cli_dispatch_sub_commands (vlib_main_t * vm,
   u8 *string;
   uword is_main_dispatch = cm == &vgm->cli_main;
 
-  parent = vec_elt_at_index (cm->commands, parent_command_index);
+  parent = *vec_elt_at_index (cm->commands, parent_command_index);
   if (is_main_dispatch && unformat (input, "help"))
     {
       uword help_at_end_of_line, i;
@@ -464,7 +573,7 @@ vlib_cli_dispatch_sub_commands (vlib_main_t * vm,
 	    {
 	      vlib_cli_command_t *d;
 
-	      d = vec_elt_at_index (cm->commands, subs[i].command_index);
+	      d = *vec_elt_at_index (cm->commands, subs[i].command_index);
 	      vlib_cli_output
 		(vm, "  %-30v %U", subs[i].name,
 		 format_vlib_cli_command_help, d, /* is_long */ 0);
@@ -564,9 +673,11 @@ vlib_cli_dispatch_sub_commands (vlib_main_t * vm,
 	si = &sub_input;
 
       if (has_sub_commands)
-	error = vlib_cli_dispatch_sub_commands (vm, cm, si, c - cm->commands);
+	error = vlib_cli_dispatch_sub_commands (vm, cm, si, c->index);
 
-      if (has_sub_commands && !error)
+      /* An error of a declarative sub-command is its own, it does not mean that
+       * the function of the parent command should handle the line instead. */
+      if (has_sub_commands && (!error || cm->error_from_declarative_command))
 	/* Found valid sub-command. */ ;
 
       else if (c->function)
@@ -578,8 +689,13 @@ vlib_cli_dispatch_sub_commands (vlib_main_t * vm,
 
 	  if (unformat (si, "?"))
 	    {
-	      vlib_cli_output (vm, "  %-40U %U", format_vlib_cli_path, c->path, format_vlib_cli_command_help, c,	/* is_long */
-			       0);
+	      if (c->handler)
+		vlib_cli_output (vm, "%U", format_vlib_cli_command_help, c,
+				 /* is_long */ 1);
+	      else
+		vlib_cli_output (vm, "  %-40U %U", format_vlib_cli_path, c->path,
+				 format_vlib_cli_command_help, c, /* is_long */
+				 0);
 	    }
 	  else
 	    {
@@ -601,15 +717,14 @@ vlib_cli_dispatch_sub_commands (vlib_main_t * vm,
 	      if (!c->is_mp_safe)
 		vlib_worker_thread_barrier_sync (vm);
 	      if (PREDICT_FALSE (vec_len (cm->perf_counter_cbs) != 0))
-		clib_call_callbacks (cm->perf_counter_cbs, cm,
-				     c - cm->commands, 0 /* before */ );
+		clib_call_callbacks (cm->perf_counter_cbs, cm, c->index, 0 /* before */);
 
 	      c->hit_counter++;
-	      c_error = c->function (vm, si, c);
+	      c_error = vlib_cli_call_function (vm, si, c);
+	      cm->error_from_declarative_command = c->handler && c_error;
 
 	      if (PREDICT_FALSE (vec_len (cm->perf_counter_cbs) != 0))
-		clib_call_callbacks (cm->perf_counter_cbs, cm,
-				     c - cm->commands, 1 /* after */ );
+		clib_call_callbacks (cm->perf_counter_cbs, cm, c->index, 1 /* after */);
 	      if (!c->is_mp_safe)
 		vlib_worker_thread_barrier_release (vm);
 
@@ -704,6 +819,8 @@ vlib_cli_input (vlib_main_t * vm,
   cp->output_function = function;
   cp->output_function_arg = function_arg;
 
+  vgm->cli_main.error_from_declarative_command = 0;
+
   do
     {
       error = vlib_cli_dispatch_sub_commands (vm, &vgm->cli_main, input,
@@ -755,51 +872,17 @@ vlib_cli_output (vlib_main_t * vm, char *fmt, ...)
   vec_free (s);
 }
 
-void *vl_msg_push_heap (void) __attribute__ ((weak));
-void *
-vl_msg_push_heap (void)
-{
-  return 0;
-}
-
-void vl_msg_pop_heap (void *oldheap) __attribute__ ((weak));
-void
-vl_msg_pop_heap (void *oldheap)
-{
-}
-
 static clib_error_t *
-show_memory_usage (vlib_main_t * vm,
-		   unformat_input_t * input, vlib_cli_command_t * cmd)
+show_memory_usage (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   clib_mem_main_t *mm = &clib_mem_main;
-  int verbose __attribute__ ((unused)) = 0;
-  int api_segment = 0, stats_segment = 0, main_heap = 0;
-  int map = 0;
-  clib_error_t *error;
+  int verbose = cli_flag (ctx, "verbose");
+  int api_segment = cli_flag (ctx, "api-segment");
+  int stats_segment = cli_flag (ctx, "stats-segment");
+  int main_heap = cli_flag (ctx, "main-heap");
+  int map = cli_flag (ctx, "map");
   uword clib_mem_trace_enable_disable (uword enable);
   uword was_enabled;
-
-
-  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (input, "verbose"))
-	verbose = 1;
-      else if (unformat (input, "api-segment"))
-	api_segment = 1;
-      else if (unformat (input, "stats-segment"))
-	stats_segment = 1;
-      else if (unformat (input, "main-heap"))
-	main_heap = 1;
-      else if (unformat (input, "map"))
-	map = 1;
-      else
-	{
-	  error = clib_error_return (0, "unknown input `%U'",
-				     format_unformat_error, input);
-	  return error;
-	}
-    }
 
   if ((api_segment + stats_segment + main_heap + map) == 0)
     {
@@ -908,14 +991,17 @@ show_memory_usage (vlib_main_t * vm,
 
 VLIB_CLI_COMMAND (show_memory_usage_command, static) = {
   .path = "show memory",
-  .short_help = "show memory [api-segment][stats-segment][verbose]\n"
-		"            [map][main-heap]",
-  .function = show_memory_usage,
+  .short_help = "Show memory usage of the heaps",
+  .args = CLI_ARGS (CLI_FLAG ("api-segment", .help = "API segment"),
+		    CLI_FLAG ("stats-segment", .help = "stats segment"),
+		    CLI_FLAG ("main-heap", .help = "main heap"),
+		    CLI_FLAG ("map", .help = "memory maps"),
+		    CLI_FLAG ("verbose", .help = "more details")),
+  .handler = show_memory_usage,
 };
 
 static clib_error_t *
-show_cpu (vlib_main_t * vm, unformat_input_t * input,
-	  vlib_cli_command_t * cmd)
+show_cpu (vlib_main_t *vm, cli_ctx_t *ctx)
 {
 #define _(a,b,c) vlib_cli_output (vm, "%-25s " b, a ":", c);
   _("Model name", "%U", format_cpu_model_name);
@@ -941,41 +1027,17 @@ show_cpu (vlib_main_t * vm, unformat_input_t * input,
 VLIB_CLI_COMMAND (show_cpu_command, static) = {
   .path = "show cpu",
   .short_help = "Show cpu information",
-  .function = show_cpu,
+  .handler = show_cpu,
 };
 
 static clib_error_t *
-enable_disable_memory_trace (vlib_main_t * vm,
-			     unformat_input_t * input,
-			     vlib_cli_command_t * cmd)
+enable_disable_memory_trace (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  int enable = 1;
-  int api_segment = 0;
-  int stats_segment = 0;
-  int main_heap = 0;
+  int enable = cli_index (ctx, "state") != 0;
+  int api_segment = cli_flag (ctx, "api-segment");
+  int stats_segment = cli_flag (ctx, "stats-segment");
+  int main_heap = cli_flag (ctx, "main-heap");
   void *oldheap;
-
-  if (!unformat_user (input, unformat_line_input, line_input))
-    return 0;
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "%U", unformat_vlib_enable_disable, &enable))
-	;
-      else if (unformat (line_input, "api-segment"))
-	api_segment = 1;
-      else if (unformat (line_input, "stats-segment"))
-	stats_segment = 1;
-      else if (unformat (line_input, "main-heap"))
-	main_heap = 1;
-      else
-	{
-	  unformat_free (line_input);
-	  return clib_error_return (0, "invalid input");
-	}
-    }
-  unformat_free (line_input);
 
   if ((api_segment + stats_segment + main_heap + (enable == 0)) == 0)
     {
@@ -1030,42 +1092,34 @@ enable_disable_memory_trace (vlib_main_t * vm,
 
 VLIB_CLI_COMMAND (enable_disable_memory_trace_command, static) = {
   .path = "memory-trace",
-  .short_help = "memory-trace on|off [api-segment][stats-segment][main-heap]\n"
-  "                   [numa-heap <numa-id>]\n",
-  .function = enable_disable_memory_trace,
+  .short_help = "Trace memory allocations of a heap",
+  .args = CLI_ARGS (CLI_VALUE ("state", cli_type_bool, .flags = CLI_F_OPTIONAL),
+		    CLI_FLAG ("api-segment", .help = "trace the API segment"),
+		    CLI_FLAG ("stats-segment", .help = "trace the stats segment"),
+		    CLI_FLAG ("main-heap", .help = "trace the main heap")),
+  .handler = enable_disable_memory_trace,
 };
 
 static clib_error_t *
-save_memory_trace (vlib_main_t *vm, unformat_input_t *input,
-		   vlib_cli_command_t *cmd)
+save_memory_trace (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  char *file, *chroot_file;
+  cli_value_t *filename = cli_get (ctx, "filename");
+  char *file = (char *) format (0, "%v%c", filename->str, 0), *chroot_file;
   uword was_enabled;
   clib_mem_trace_t *t, *mem_traces = 0;
-  u8 *tmp;
-  cJSON *traces, *trace, *traceback, *symbol;
+  clib_json_text_t j;
   int i;
   FILE *fp;
-  char *json_str = 0;
+  u8 *json_str;
 
-  cJSON_Hooks cjson_hooks = {
-    .malloc_fn = clib_mem_alloc,
-    .free_fn = clib_mem_free,
-    .realloc_fn = clib_mem_realloc,
-  };
-  cJSON_InitHooks (&cjson_hooks);
-
-  if (!unformat (input, "%s", &file))
-    {
-      vlib_cli_output (vm, "expected file name, got `%U'",
-		       format_unformat_error, input);
-      return 0;
-    }
+  /* Release the parser's temporary filename before taking the snapshot. */
+  vec_free (filename->str);
 
   /* It's fairly hard to get "../oopsie" through unformat; just in case */
   if (strstr (file, "..") || strchr (file, '/'))
     {
       vlib_cli_output (vm, "illegal characters in filename '%s'", file);
+      vec_free (file);
       return 0;
     }
   chroot_file = (char *) format (0, "/tmp/%s%c", file, 0);
@@ -1073,7 +1127,7 @@ save_memory_trace (vlib_main_t *vm, unformat_input_t *input,
   fp = fopen ((char *) chroot_file, "w");
   if (fp == NULL)
     {
-      vlib_cli_output (vm, "couldn't open output file %s '%s'", chroot_file);
+      vlib_cli_output (vm, "couldn't open output file '%s'", chroot_file);
       vec_free (chroot_file);
       return 0;
     }
@@ -1081,43 +1135,35 @@ save_memory_trace (vlib_main_t *vm, unformat_input_t *input,
   was_enabled = clib_mem_trace_enable_disable (0);
   vlib_cli_output (vm, "Saving trace to '%s'", chroot_file);
   mem_traces = clib_mem_trace_dup (current_traced_heap);
-  traces = cJSON_CreateArray ();
+  clib_json_init (&j);
+  clib_json_add_array (&j, 0);
   vec_foreach (t, mem_traces)
     {
       /* Skip over free elements. */
       if (t->n_allocations == 0)
 	continue;
 
-      trace = cJSON_CreateObject ();
-      cJSON_AddNumberToObject (trace, "count", t->n_allocations);
-      cJSON_AddNumberToObject (trace, "bytes", t->n_bytes);
-      tmp = format (0, "%p%c", t->offset, 0);
-      cJSON_AddStringToObject (trace, "sample", (char *) tmp);
-      vec_free (tmp);
-      traceback = cJSON_AddArrayToObject (trace, "traceback");
+      clib_json_add_object (&j, 0);
+      clib_json_add_number (&j, "count", t->n_allocations);
+      clib_json_add_number (&j, "bytes", t->n_bytes);
+      clib_json_add_string (&j, "sample", "%p", t->offset);
+      clib_json_add_array (&j, "traceback");
       for (i = 0; i < ARRAY_LEN (t->callers) && t->callers[i]; i++)
-	{
 #if defined(CLIB_UNIX) && !defined(__APPLE__)
-	  tmp = format (0, "%U%c\n", format_clib_elf_symbol_with_address,
-			t->callers[i], 0);
-	  symbol = cJSON_CreateString ((char *) tmp);
-	  cJSON_AddItemToArray (traceback, symbol);
-	  vec_free (tmp);
+	clib_json_add_string (&j, 0, "%U", format_clib_elf_symbol_with_address, t->callers[i]);
 #else
-	  tmp = format (0, "%p%c\n", t->callers[i], 0);
-	  symbol = cJSON_CreateString ((char *) tmp);
-	  cJSON_AddItemToArray (traceback, symbol);
-	  vec_free (tmp);
+	clib_json_add_string (&j, 0, "%p", t->callers[i]);
 #endif
-	}
-
-      cJSON_AddItemToArray (traces, trace);
+      clib_json_parent (&j);
+      clib_json_parent (&j);
     }
-  json_str = cJSON_PrintUnformatted (traces);
-  cJSON_Delete (traces);
-  fputs (json_str, fp);
+
+  clib_json_set_indent (&j, 0);
+  json_str = format (0, "%U", format_clib_json_text, &j);
+  clib_json_free (&j);
+  fwrite (json_str, 1, vec_len (json_str), fp);
   fclose (fp);
-  clib_mem_free (json_str);
+  vec_free (json_str);
 
   vec_free (mem_traces);
   clib_mem_trace_enable_disable (was_enabled);
@@ -1136,13 +1182,13 @@ save_memory_trace (vlib_main_t *vm, unformat_input_t *input,
 ?*/
 VLIB_CLI_COMMAND (save_memory_trace_command, static) = {
   .path = "save memory-trace",
-  .short_help = "save memory-trace <filename>",
-  .function = save_memory_trace,
+  .short_help = "Save the memory traces of the traced heap as JSON to /tmp/<filename>",
+  .args = CLI_ARGS (CLI_VALUE ("filename", cli_type_string)),
+  .handler = save_memory_trace,
 };
 
 static clib_error_t *
-restart_cmd_fn (vlib_main_t * vm, unformat_input_t * input,
-		vlib_cli_command_t * cmd)
+restart_cmd_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   vlib_global_main_t *vgm = vlib_get_global_main ();
   clib_file_main_t *fm = &file_main;
@@ -1164,10 +1210,10 @@ restart_cmd_fn (vlib_main_t * vm, unformat_input_t * input,
   return 0;
 }
 
-VLIB_CLI_COMMAND (restart_cmd,static) = {
-    .path = "restart",
-    .short_help = "restart process",
-    .function = restart_cmd_fn,
+VLIB_CLI_COMMAND (restart_cmd, static) = {
+  .path = "restart",
+  .short_help = "restart process",
+  .handler = restart_cmd_fn,
 };
 
 #ifdef TEST_CODE
@@ -1177,8 +1223,7 @@ VLIB_CLI_COMMAND (restart_cmd,static) = {
  */
 
 static clib_error_t *
-sleep_ten_seconds (vlib_main_t * vm,
-		   unformat_input_t * input, vlib_cli_command_t * cmd)
+sleep_ten_seconds (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   u16 i;
   u16 my_id = rand ();
@@ -1196,7 +1241,7 @@ sleep_ten_seconds (vlib_main_t * vm,
 
 VLIB_CLI_COMMAND (ping_command, static) = {
   .path = "test sleep",
-  .function = sleep_ten_seconds,
+  .handler = sleep_ten_seconds,
   .short_help = "Sleep for 10 seconds",
 };
 #endif /* ifdef TEST_CODE */
@@ -1263,8 +1308,8 @@ add_sub_command (vlib_cli_main_t * cm, uword parent_index, uword child_index)
   u8 *sub_name;
   word i, l;
 
-  p = vec_elt_at_index (cm->commands, parent_index);
-  c = vec_elt_at_index (cm->commands, child_index);
+  p = *vec_elt_at_index (cm->commands, parent_index);
+  c = *vec_elt_at_index (cm->commands, child_index);
 
   l = parent_path_len (c->path);
   if (l == ~0)
@@ -1351,6 +1396,17 @@ add_sub_command (vlib_cli_main_t * cm, uword parent_index, uword child_index)
     }
 }
 
+static vlib_cli_command_t *
+vlib_cli_alloc_command (vlib_cli_main_t *cm)
+{
+  vlib_cli_command_t *c = clib_mem_alloc (sizeof (*c));
+
+  clib_memset (c, 0, sizeof (*c));
+  c->index = vec_len (cm->commands);
+  vec_add1 (cm->commands, c);
+  return c;
+}
+
 static void
 vlib_cli_make_parent (vlib_cli_main_t * cm, uword ci)
 {
@@ -1361,7 +1417,7 @@ vlib_cli_make_parent (vlib_cli_main_t * cm, uword ci)
   /* Root command (index 0) should have already been added. */
   ASSERT (vec_len (cm->commands) > 0);
 
-  c = vec_elt_at_index (cm->commands, ci);
+  c = *vec_elt_at_index (cm->commands, ci);
   p_len = parent_path_len (c->path);
 
   /* No space?  Parent is root command. */
@@ -1380,11 +1436,10 @@ vlib_cli_make_parent (vlib_cli_main_t * cm, uword ci)
   if (!p)
     {
       /* Parent does not exist; create it. */
-      vec_add2 (cm->commands, parent, 1);
+      parent = vlib_cli_alloc_command (cm);
       parent->path = p_path;
-      hash_set_mem (cm->command_index_by_path, parent->path,
-		    parent - cm->commands);
-      pi = parent - cm->commands;
+      hash_set_mem (cm->command_index_by_path, parent->path, parent->index);
+      pi = parent->index;
     }
   else
     {
@@ -1410,10 +1465,20 @@ vlib_cli_command_registration_helper (vlib_cli_command_t *x)
 {
   vlib_global_main_t *vgm = vlib_get_global_main ();
   vlib_cli_main_t *cm = &vgm->cli_main;
+
+  if (x->handler)
+    {
+      ASSERT (x->function == 0);
+      x->function = cli_dispatch;
+      x->function_arg = (uword) x;
+    }
   x->next_cli_command = cm->cli_command_registrations;
   cm->cli_command_registrations = x;
   if (cm->command_index_by_path)
-    vlib_cli_register (vgm->vlib_mains[0], x);
+    {
+      clib_error_t *error = vlib_cli_register (vgm->vlib_mains[0], x);
+      clib_error_report (error);
+    }
 }
 
 clib_error_t *
@@ -1422,6 +1487,7 @@ vlib_cli_register (vlib_main_t * vm, vlib_cli_command_t * c)
   vlib_global_main_t *vgm = vlib_get_global_main ();
   vlib_cli_main_t *cm = &vgm->cli_main;
   clib_error_t *error = 0;
+  vlib_cli_command_t *n;
   uword ci, *p;
   char *normalized_path;
 
@@ -1442,10 +1508,10 @@ vlib_cli_register (vlib_main_t * vm, vlib_cli_command_t * c)
       vlib_cli_command_t *d;
 
       ci = p[0];
-      d = vec_elt_at_index (cm->commands, ci);
+      d = *vec_elt_at_index (cm->commands, ci);
 
       /* If existing command was created via vlib_cli_make_parent
-         replaced it with callers data. */
+	 replaced it with callers data. */
       if (vlib_cli_command_is_empty (d))
 	{
 	  vlib_cli_command_t save = d[0];
@@ -1457,6 +1523,7 @@ vlib_cli_register (vlib_main_t * vm, vlib_cli_command_t * c)
 
 	  /* Save internal fields. */
 	  d->path = save.path;
+	  d->index = save.index;
 	  d->sub_commands = save.sub_commands;
 	  d->sub_command_index_by_name = save.sub_command_index_by_name;
 	  d->sub_command_positions = save.sub_command_positions;
@@ -1479,14 +1546,15 @@ vlib_cli_register (vlib_main_t * vm, vlib_cli_command_t * c)
       if (vec_len (cm->commands) == 0)
 	{
 	  /* Create command with index 0; path is empty string. */
-	  vec_resize (cm->commands, 1);
+	  vlib_cli_alloc_command (cm);
 	}
 
       ci = vec_len (cm->commands);
       hash_set_mem (cm->command_index_by_path, normalized_path, ci);
-      vec_add1 (cm->commands, c[0]);
-
-      c = vec_elt_at_index (cm->commands, ci);
+      n = vlib_cli_alloc_command (cm);
+      *n = c[0];
+      n->index = ci;
+      c = n;
       c->path = normalized_path;
 
       /* Don't inherit from registration. */
@@ -1562,45 +1630,16 @@ done:
 #endif
 
 static clib_error_t *
-event_logger_trace_command_fn (vlib_main_t * vm,
-			       unformat_input_t * input,
-			       vlib_cli_command_t * cmd)
+event_logger_trace_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
-  unformat_input_t _line_input, *line_input = &_line_input;
-  int enable = 1;
-  int api = 0, cli = 0, barrier = 0, dispatch = 0, circuit = 0, tw_expiration = 0;
-  u32 circuit_node_index;
+  int enable = cli_index (ctx, "state") != 0;
+  int api = cli_flag (ctx, "api"), cli = cli_flag (ctx, "cli"), barrier = cli_flag (ctx, "barrier");
+  int dispatch = cli_flag (ctx, "dispatch"), circuit = cli_flag (ctx, "circuit-node");
+  int tw_expiration = cli_flag (ctx, "timers");
+  u32 circuit_node_index = cli_index (ctx, "circuit-node");
 
-  if (!unformat_user (input, unformat_line_input, line_input))
+  if (vec_len (ctx->values) == 0)
     goto print_status;
-
-  while (unformat_check_input (line_input) != UNFORMAT_END_OF_INPUT)
-    {
-      if (unformat (line_input, "api"))
-	api = 1;
-      else if (unformat (line_input, "dispatch"))
-	dispatch = 1;
-      else if (unformat (line_input, "timers"))
-	tw_expiration = 1;
-      else if (unformat (line_input, "circuit-node %U",
-			 unformat_vlib_node, vm, &circuit_node_index))
-	circuit = 1;
-      else if (unformat (line_input, "cli"))
-	cli = 1;
-      else if (unformat (line_input, "barrier"))
-	barrier = 1;
-      else if (unformat (line_input, "disable"))
-	enable = 0;
-      else if (unformat (line_input, "off"))
-	enable = 0;
-      else if (unformat (line_input, "enable"))
-	enable = 1;
-      else if (unformat (line_input, "on"))
-	enable = 1;
-      else
-	break;
-    }
-  unformat_free (line_input);
 
   vl_api_set_elog_trace_api_messages
     (api ? enable : vl_api_get_elog_trace_api_messages ());
@@ -1670,27 +1709,31 @@ print_status:
 ?*/
 VLIB_CLI_COMMAND (event_logger_trace_command, static) = {
   .path = "event-logger trace",
-  .short_help = "event-logger trace [api][cli][dispatch][tw_timer][barrier][dispatch]\n"
-		"[circuit-node <name> e.g. ethernet-input][disable]",
-  .function = event_logger_trace_command_fn,
+  .short_help = "Control event logging of api, cli, and thread barrier events",
+  .args = CLI_ARGS (CLI_FLAG ("api", .help = "API messages"),
+		    CLI_FLAG ("cli", .help = "CLI commands"),
+		    CLI_FLAG ("barrier", .help = "worker barrier syncs"),
+		    CLI_FLAG ("dispatch", .help = "graph node dispatch"),
+		    CLI_FLAG ("timers", .help = "timing wheel expiration"),
+		    CLI_OPT_KEYWORD ("circuit-node", cli_type_node,
+				     .help = "graph circuit of a node, e.g. ethernet-input"),
+		    CLI_VALUE ("state", cli_type_bool, .flags = CLI_F_OPTIONAL)),
+  .handler = event_logger_trace_command_fn,
 };
 
 static clib_error_t *
-suspend_command_fn (vlib_main_t * vm,
-		    unformat_input_t * input, vlib_cli_command_t * cmd)
+suspend_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   vlib_process_suspend (vm, 30e-3);
   return 0;
 }
 
-VLIB_CLI_COMMAND (suspend_command, static) =
-{
+VLIB_CLI_COMMAND (suspend_command, static) = {
   .path = "suspend",
   .short_help = "suspend debug CLI for 30ms",
-  .function = suspend_command_fn,
+  .handler = suspend_command_fn,
   .is_mp_safe = 1,
 };
-
 
 static int
 sort_cmds_by_path (void *a1, void *a2)
@@ -1702,8 +1745,8 @@ sort_cmds_by_path (void *a1, void *a2)
   vlib_cli_command_t *c1, *c2;
   int i, lmin;
 
-  c1 = vec_elt_at_index (cm->commands, *index1);
-  c2 = vec_elt_at_index (cm->commands, *index2);
+  c1 = *vec_elt_at_index (cm->commands, *index1);
+  c2 = *vec_elt_at_index (cm->commands, *index2);
 
   lmin = vec_len (c1->path);
   lmin = (vec_len (c2->path) >= lmin) ? lmin : vec_len (c2->path);
@@ -1725,6 +1768,9 @@ typedef struct
   u32 parent_command_index;
   int show_mp_safe;
   int show_not_mp_safe;
+  int show_legacy;
+  int show_not_legacy;
+  int show_structured;
   int show_hit;
   int clear_hit;
 } vlib_cli_walk_args_t;
@@ -1742,13 +1788,15 @@ cli_recursive_walk (vlib_cli_walk_args_t * aa)
   *a = *aa;
   cm = a->cm;
 
-  parent = vec_elt_at_index (cm->commands, a->parent_command_index);
+  parent = *vec_elt_at_index (cm->commands, a->parent_command_index);
 
   if (parent->function)
     {
-      if (((a->show_mp_safe && parent->is_mp_safe)
-	   || (a->show_not_mp_safe && !parent->is_mp_safe))
-	  && (a->show_hit == 0 || parent->hit_counter))
+      if (((a->show_mp_safe && parent->is_mp_safe) ||
+	   (a->show_not_mp_safe && !parent->is_mp_safe)) &&
+	  ((a->show_legacy && !parent->handler) || (a->show_not_legacy && parent->handler)) &&
+	  (!a->show_structured || parent->is_structured) &&
+	  (a->show_hit == 0 || parent->hit_counter))
 	{
 	  vec_add1 (cm->sort_vector, a->parent_command_index);
 	}
@@ -1771,6 +1819,9 @@ format_mp_safe (u8 * s, va_list * args)
   vlib_cli_main_t *cm = va_arg (*args, vlib_cli_main_t *);
   int show_mp_safe = va_arg (*args, int);
   int show_not_mp_safe = va_arg (*args, int);
+  int show_legacy = va_arg (*args, int);
+  int show_not_legacy = va_arg (*args, int);
+  int show_structured = va_arg (*args, int);
   int show_hit = va_arg (*args, int);
   int clear_hit = va_arg (*args, int);
   vlib_cli_command_t *c;
@@ -1787,6 +1838,9 @@ format_mp_safe (u8 * s, va_list * args)
   a->parent_command_index = 0;
   a->show_mp_safe = show_mp_safe;
   a->show_not_mp_safe = show_not_mp_safe;
+  a->show_legacy = show_legacy;
+  a->show_not_legacy = show_not_legacy;
+  a->show_structured = show_structured;
   a->show_hit = show_hit;
   a->clear_hit = clear_hit;
 
@@ -1796,44 +1850,67 @@ format_mp_safe (u8 * s, va_list * args)
 
   for (i = 0; i < vec_len (cm->sort_vector); i++)
     {
-      c = vec_elt_at_index (cm->commands, cm->sort_vector[i]);
+      c = *vec_elt_at_index (cm->commands, cm->sort_vector[i]);
       s = format (s, format_string, c->path, c->hit_counter);
     }
 
   return s;
 }
 
+static void
+show_cli_summary (vlib_main_t *vm, vlib_cli_main_t *cm)
+{
+  vlib_cli_walk_args_t a = {
+    .cm = cm,
+    .show_mp_safe = 1,
+    .show_not_mp_safe = 1,
+    .show_legacy = 1,
+    .show_not_legacy = 1,
+  };
+  u32 n_legacy = 0, n_mp_safe = 0, *ci;
+
+  vec_reset_length (cm->sort_vector);
+  cli_recursive_walk (&a);
+
+  vec_foreach (ci, cm->sort_vector)
+    {
+      vlib_cli_command_t *c = *vec_elt_at_index (cm->commands, *ci);
+
+      n_legacy += c->handler == 0;
+      n_mp_safe += c->is_mp_safe != 0;
+    }
+
+  vlib_cli_output (vm, "total    %u", vec_len (cm->sort_vector));
+  vlib_cli_output (vm, "legacy   %u", n_legacy);
+  vlib_cli_output (vm, "mp-safe  %u", n_mp_safe);
+}
 
 static clib_error_t *
-show_cli_command_fn (vlib_main_t * vm,
-		     unformat_input_t * input, vlib_cli_command_t * cmd)
+show_cli_command_fn (vlib_main_t *vm, cli_ctx_t *ctx)
 {
   vlib_global_main_t *vgm = vlib_get_global_main ();
-  int show_mp_safe = 0;
-  int show_not_mp_safe = 0;
-  int show_hit = 0;
-  int clear_hit = 0;
+  int show_mp_safe = cli_flag (ctx, "mp-safe");
+  int show_not_mp_safe = cli_flag (ctx, "not-mp-safe");
+  int show_legacy = cli_flag (ctx, "legacy");
+  int show_not_legacy = cli_flag (ctx, "not-legacy");
+  int show_structured = cli_flag (ctx, "structured");
+  int show_hit = cli_flag (ctx, "hit");
+  int clear_hit = cli_flag (ctx, "clear-hit");
 
-  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+  if (cli_flag (ctx, "summary"))
     {
-      if (unformat (input, "mp-safe"))
-	show_mp_safe = 1;
-      if (unformat (input, "not-mp-safe"))
-	show_not_mp_safe = 1;
-      else if (unformat (input, "hit"))
-	show_hit = 1;
-      else if (unformat (input, "clear-hit"))
-	clear_hit = 1;
-      else
-	break;
+      show_cli_summary (vm, &vgm->cli_main);
+      return 0;
     }
 
   /* default set: all cli commands */
   if (clear_hit == 0 && (show_mp_safe + show_not_mp_safe) == 0)
     show_mp_safe = show_not_mp_safe = 1;
+  if (show_legacy + show_not_legacy == 0)
+    show_legacy = show_not_legacy = 1;
 
-  vlib_cli_output (vm, "%U", format_mp_safe, &vgm->cli_main, show_mp_safe,
-		   show_not_mp_safe, show_hit, clear_hit);
+  vlib_cli_output (vm, "%U", format_mp_safe, &vgm->cli_main, show_mp_safe, show_not_mp_safe,
+		   show_legacy, show_not_legacy, show_structured, show_hit, clear_hit);
   if (clear_hit)
     vlib_cli_output (vm, "hit counters cleared...");
 
@@ -1844,7 +1921,8 @@ show_cli_command_fn (vlib_main_t * vm,
  * Displays debug cli command information
  *
  * @cliexpar
- * @cliexstart{show cli [mp-safe][not-mp-safe][hit][clear-hit]}
+ * @cliexstart{show cli
+[mp-safe][not-mp-safe][legacy][not-legacy][structured][summary][hit][clear-hit]}
  *
  * "show cli" displays the entire debug cli:
  *
@@ -1873,6 +1951,15 @@ show_cli_command_fn (vlib_main_t * vm,
  * "show cli not-mp-safe" displays debug CLI commands
  * which cause worker thread barrier synchronization
  *
+ * "show cli legacy" displays the commands which are not converted to
+ * typed arguments, "show cli not-legacy" the ones which are.
+ *
+ * "show cli structured" displays the commands which can emit structured
+ * output (json, where).
+ *
+ * "show cli summary" displays the total number of commands and how many of
+ * them are legacy and mp-safe.
+ *
  * "show cli hit" displays commands which have been executed. Qualify
  * as desired with "mp-safe" or "not-mp-safe".
  *
@@ -1880,11 +1967,19 @@ show_cli_command_fn (vlib_main_t * vm,
  * @cliexend
 ?*/
 
-VLIB_CLI_COMMAND (show_cli_command, static) =
-{
+VLIB_CLI_COMMAND (show_cli_command, static) = {
   .path = "show cli",
-  .short_help = "show cli [mp-safe][not-mp-safe][hit][clear-hit]",
-  .function = show_cli_command_fn,
+  .short_help = "Show the CLI commands",
+  .args = CLI_ARGS (CLI_FLAG ("mp-safe", .help = "only commands which are mp-safe"),
+		    CLI_FLAG ("not-mp-safe", .help = "only commands which are not mp-safe"),
+		    CLI_FLAG ("legacy",
+			      .help = "only commands which are not converted to typed arguments"),
+		    CLI_FLAG ("not-legacy", .help = "only commands with typed arguments"),
+		    CLI_FLAG ("structured", .help = "only commands with structured output"),
+		    CLI_FLAG ("summary", .help = "show the number of commands"),
+		    CLI_FLAG ("hit", .help = "show the hit counters"),
+		    CLI_FLAG ("clear-hit", .help = "clear the hit counters")),
+  .handler = show_cli_command_fn,
   .is_mp_safe = 1,
 };
 

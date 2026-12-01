@@ -54,7 +54,6 @@ tcp_cc_congestion_undo (tcp_connection_t *tc)
   tc->cwnd = clib_max (tc->cwnd, tc->prev_cwnd);
   tc->ssthresh = clib_max (tc->ssthresh, tc->prev_ssthresh);
   tcp_cc_undo_recovery (tc);
-  ASSERT (tc->rto_boff == 0);
   TCP_EVT (TCP_EVT_CC_EVT, tc, 5);
 }
 
@@ -96,67 +95,13 @@ tcp_cc_get_pacing_rate (tcp_connection_t *tc)
   if (tc->cc_algo->get_pacing_rate)
     return tc->cc_algo->get_pacing_rate (tc);
 
-  return tcp_cc_window_pacing_rate (tc, 1.0);
+  return tcp_cc_window_pacing_rate (tc, TCP_PACING_GAIN);
 }
 
 static inline void *
 tcp_cc_data (tcp_connection_t * tc)
 {
   return (void *) tc->cc_data;
-}
-
-/**
- * Record the end of a flight that permits congestion window growth.
- *
- * @param tc		TCP connection
- * @param max_dequeue	TX fifo bytes at burst start, including outstanding data
- */
-always_inline void
-tcp_cc_update_cwnd_limited (tcp_connection_t *tc, u32 max_dequeue)
-{
-  u32 outstanding;
-
-  /* Keep an expired marker close to snd_una across sequence wrap. */
-  if (seq_lt (tc->cwnd_limited_seq, tc->snd_una))
-    tc->cwnd_limited_seq = tc->snd_una;
-
-  /* A smaller receive window, rather than cwnd, constrained the sender. */
-  if (tc->cwnd > tc->snd_wnd)
-    return;
-
-  /* Queued data could fill cwnd, so a short flight reflects pacing or output
-   * scheduling rather than application-limited input. */
-  if (max_dequeue >= tc->cwnd)
-    tc->cwnd_limited_seq = tc->snd_nxt;
-  else
-    {
-      outstanding = tc->snd_nxt - tc->snd_una;
-
-      /* RFC 7661 allows standard slow-start growth once the sender has
-       * validated more than half of cwnd. Unsent data with less than one MSS
-       * of headroom also exhausts cwnd. */
-      if (outstanding >= tc->cwnd || (tcp_in_slowstart (tc) && outstanding > tc->cwnd / 2) ||
-	  (tc->cwnd - outstanding < tc->snd_mss && max_dequeue > outstanding))
-	tc->cwnd_limited_seq = tc->snd_nxt;
-    }
-}
-
-/**
- * Record whether cwnd or the application limited a send burst.
- *
- * Apps enqueue without notifying tcp, so it cannot check app-limited state at each write. Running
- * dry after a burst sets the same marker the next write would, because acks move bytes from flight
- * to delivered until more data is sent.
- *
- * @param tc		tcp connection
- * @param max_dequeue	tx fifo bytes at burst start, including outstanding data
- */
-always_inline void
-tcp_cc_check_limited (tcp_connection_t *tc, u32 max_dequeue)
-{
-  tcp_cc_update_cwnd_limited (tc, max_dequeue);
-  if (tc->cfg_flags & TCP_CFG_F_BYTE_TRACKER)
-    tcp_bt_check_app_limited (tc, max_dequeue - (tc->snd_nxt - tc->snd_una));
 }
 
 /** Return true if this ACK covers a flight that permits cwnd growth. */

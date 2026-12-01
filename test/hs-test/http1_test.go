@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 
 	"github.com/onsi/gomega/ghttp"
 	"github.com/onsi/gomega/gmeasure"
+	"github.com/quic-go/quic-go/http3"
 
 	. "fd.io/hs-test/infra"
 	. "github.com/onsi/ginkgo/v2"
@@ -30,16 +33,27 @@ func init() {
 	RegisterVethTests(HttpCliTest, HttpCliConnectErrorTest, HttpCliConnectNoRouteTest,
 		HttpCliListenTcpPortInUseTest, HttpCliTlsTest, HttpCliEchoTest)
 	RegisterSoloVethTests(HttpClientGetMemLeakTest)
-	RegisterHttp1Tests(HeaderServerTest, HttpPersistentConnectionTest, HttpPipeliningTest,
+	RegisterHttp1Suite("Http1Suite", HeaderServerTest, HttpPersistentConnectionTest, HttpPipeliningTest,
+		HttpMethodsTest, HttpMethodsFragmentedTest, HttpHeadResponseFramingTest, HttpCliOptionsStreamTest,
+		HttpCliHeadStreamCleanupTest,
+		HttpHeadContentLengthTest,
 		HttpCliMethodNotAllowedTest, HttpAbsoluteFormUriTest, HttpCliBadRequestTest,
 		HttpInvalidRequestLineTest, HttpIncrementalRequestLineTest, HttpFragmentedH2PrefaceTest, HttpMethodNotImplementedTest, HttpInvalidHeadersTest, HttpMissingHostHeaderTest,
 		HttpContentLengthTest, HttpVersionNotSupportedTest, HttpInvalidContentLengthTest, HttpInvalidTargetSyntaxTest, HttpUriDecodeTest,
-		HttpHeadersTest, HttpClientTest, HttpClientErrRespTest, HttpClientPostFormTest, HttpClientPostFormPtrTest,
+		HttpHeadersTest, HttpRequestLineTest, HttpIgnoreH2UpgradeTest, HttpInvalidAuthorityFormUriTest, HttpConnectUdpDraft03TargetTest,
+		HttpHeaderErrorConnectionDropTest, HttpContentLengthLongerBodyTest, HttpFragmentedHeadersTest,
+		HttpHeaderListSizeLimitTest, HttpOversizedHeaderNameTest)
+	RegisterHttp1Suite("Http1SuiteClient", HttpMethodsClientTest, HttpHeadClientReuseTest, HttpInterimResponsesTest,
+		HttpClientTest, HttpClientErrRespTest, HttpClientPostFormTest, HttpClientPostFormPtrTest,
 		HttpClientGet128kbResponseTest, HttpClientGetResponseBodyTest, HttpClientGetTlsNoRespBodyTest, HttpClientPostFileTest, HttpClientPostFilePtrTest,
-		HttpRequestLineTest, HttpClientGetTimeout, HttpConnTimeoutTest, HttpClientGetRepeatTest, HttpClientPostRepeatTest,
-		HttpIgnoreH2UpgradeTest, HttpInvalidAuthorityFormUriTest, HttpHeaderErrorConnectionDropTest,
-		HttpClientInvalidHeaderNameTest, HttpTimerSessionDisable, HttpClientBodySizeTest, HttpClientResponseLengthOverflowTest,
-		HttpCliSmallRxFifoReplyTest, HttpCliFragmentedReplyTest, HttpContentLengthLongerBodyTest,
+		HttpClientEmptyContentLengthResponseTest, HttpClientDuplicateHeadersTest,
+		HttpClientGetTimeout, HttpClientGetRepeatTest, HttpClientPostRepeatTest,
+		HttpClientInvalidHeaderNameTest, HttpClientBodySizeTest, HttpClientResponseLengthOverflowTest,
+		HttpClientNoPrintTest, HttpClientChunkedDownloadTest, HttpClientChunkedBodyTest, HttpClientChunkedRedirectTest,
+		HttpClientPutStreamingTest, HttpClientPostRejectedTest,
+		HttpClientRedirect302Test, HttpClientRedirect308Test, HttpClientRedirectLimitTest, HttpClientRedirectGetMemLeakTest,
+		HttpClientRedirectPostMemLeakTest, HttpClientFragmentedHeadersTest)
+	RegisterHttp1Suite("Http1SuiteStreaming", HttpCliSmallRxFifoReplyTest, HttpCliFragmentedReplyTest,
 		HttpCliClientGetBodyTest, HttpCliClientGetBodyPtrTest,
 		HttpCliClientPostBodyTest, HttpCliClientPostBodyPtrTest,
 		HttpCliClientPutBodyTest, HttpCliClientPutBodyPtrTest,
@@ -47,7 +61,8 @@ func init() {
 		HttpCliClientHeadersTest, HttpCliClientLargeHeadersRejectedTest, HttpCliServerEchoTest,
 		HttpCliClientStreamGetTest, HttpCliClientStreamPostTest, HttpCliClientStreamPutTest, HttpCliClientStreamTlsTest,
 		HttpCliClientStreamEmptyTest, HttpCliClientStreamDrainTest, HttpCliClientStreamCloseTest,
-		HttpCliClientStreamEarlyResponseTest, HttpCliClientEarlyResponseFinTest, HttpCliClientStreamWireTest,
+		HttpCliClientStreamEarlyResponseTest, HttpCliClientEarlyResponseFinTest, HttpCliClientInterimUploadTest,
+		HttpCliClientStreamWireTest,
 		HttpCliClientChunkedTest, HttpCliClientChunkedFragmentedTest, HttpCliClientChunkedTrailersTest,
 		HttpCliClientChunkedBackpressureTest, HttpCliClientChunkedHalfCloseTest,
 		HttpCliClientChunkedBadFramingTest, HttpCliClientChunkedHeadersTest,
@@ -60,21 +75,26 @@ func init() {
 		HttpCliServerChunkedResetBeforeAcceptTest,
 		HttpCliServerChunkedEarlyReplyTest, HttpCliServerChunkedCliTest, HttpCliServerChunkedTlsTest,
 		HttpCliServerChunkedCurlUploadTest, HttpCliServerChunkedCurlDownloadTest,
-		HttpClientNoPrintTest, HttpClientChunkedDownloadTest, HttpClientChunkedBodyTest, HttpClientChunkedRedirectTest,
-		HttpClientPutStreamingTest, HttpClientPostRejectedTest,
-		HttpClientRedirect302Test, HttpClientRedirect308Test, HttpSendGetAndCloseTest, HttpClientRedirectLimitTest, HttpClientRedirectGetMemLeakTest,
-		HttpClientRedirectPostMemLeakTest, HttpGetTpsTest, HttpPostTpsTest, HttpGetTpsInterruptModeTest, HttpPostTpsInterruptModeTest,
+		Http1StreamingInteropTest, Http1ServerStreamingInteropTest)
+	RegisterHttp1Suite("Http1SuiteLifecycle", HttpConnTimeoutTest, HttpTimerSessionDisable, HttpSendGetAndCloseTest,
+		HttpGetTpsTest, HttpPostTpsTest, HttpGetTpsInterruptModeTest, HttpPostTpsInterruptModeTest,
 		HttpPostTpsTlsTest, HttpGetTpsTlsTest, HttpTpsTest,
-		HttpFragmentedHeadersTest, HttpClientFragmentedHeadersTest, HttpClientPartialResponseFinTest,
+		HttpClientPartialResponseFinTest,
 		HttpPartialRequestPeerResetTest, HttpPartialRequestPeerFinTest, HttpPartialRequestListenerRemovedTest,
 		HttpIncompleteHeadersFullFifoTest, HttpClientIncompleteHeadersFullFifoTest,
 		HttpIncompleteHeadersTimeoutTest)
 	var headerLimitConfig Stanza
 	headerLimitConfig.NewStanza("http").NewStanza("http1").Append("max-header-list-size 128").Close().Close()
-	RegisterHttp1TestsWithConfig(headerLimitConfig, HttpHeaderListSizeLimitTest)
+	SetHttp1TestStartupConfig(headerLimitConfig, HttpHeaderListSizeLimitTest)
 	var largeHeaderLimitConfig Stanza
 	largeHeaderLimitConfig.NewStanza("http").NewStanza("http1").Append("max-header-list-size 131072").Close().Close()
-	RegisterHttp1TestsWithConfig(largeHeaderLimitConfig, HttpOversizedHeaderNameTest)
+	SetHttp1TestStartupConfig(largeHeaderLimitConfig, HttpOversizedHeaderNameTest)
+	var invalidHeaderConfig Stanza
+	invalidHeaderConfig.NewStanza("tcp").Append("finwait2-time 5").Close()
+	SetHttp1TestStartupConfig(invalidHeaderConfig, HttpClientInvalidHeaderNameTest)
+	var timeWaitConfig Stanza
+	timeWaitConfig.NewStanza("tcp").Append("timewait-time 5").Close()
+	SetHttp1TestStartupConfig(timeWaitConfig, HttpCliHeadStreamCleanupTest, HttpPartialRequestListenerRemovedTest)
 	RegisterHttp1SoloTests(HttpClientPostMemLeakTest, HttpInvalidClientRequestMemLeakTest, HttpTpsMemLeakTest)
 	RegisterHttp1MWTests(HttpClientGetRepeatMWTest, HttpClientPtrGetRepeatMWTest, HttpTsFifoMemPressureMWTest)
 	RegisterNoTopo6SoloTests(HttpClientGetResponseBody6Test, HttpClientGetTlsResponseBody6Test)
@@ -82,6 +102,140 @@ func init() {
 
 const wwwRootPath = "/tmp/www_root"
 const defaultHttpTimeout = time.Second * 10
+
+// Use complete HTTP implementations as peers as well as the raw framing peers.
+// Both directions stream, and response trailers must not become application data.
+func httpStreamingInteropHandler(major int, body string, handled chan<- error) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err == nil && (r.ProtoMajor != major || r.Header.Get("Content-Length") != "" ||
+			r.ContentLength > 0 || string(data) != body) {
+			err = fmt.Errorf("%s %s: content-length=%d, received %d of %d bytes", r.Method,
+				r.Proto, r.ContentLength, len(data), len(body))
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			handled <- err
+			return
+		}
+		checksum := fmt.Sprintf("%x", sha256.Sum256(data))
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Trailer", "X-Checksum")
+		_, err = io.WriteString(w, checksum[:16])
+		w.(http.Flusher).Flush()
+		if err == nil {
+			time.Sleep(10 * time.Millisecond)
+			_, err = io.WriteString(w, checksum[16:])
+		}
+		w.Header().Set("X-Checksum", "discarded-trailer")
+		handled <- err
+	})
+}
+
+// Exercise EOF timing and FIFO backpressure with POST, plus GET and PUT smoke cases.
+func httpStreamingTxCases(largeBody string) []struct{ method, body, options string } {
+	return []struct{ method, body, options string }{
+		{method: "POST"},
+		{method: "POST", options: "eof-after-drain tx-delay 0.001"},
+		{method: "POST", body: largeBody},
+		{method: "POST", body: largeBody, options: "eof-after-drain tx-delay 0.001"},
+		{method: "GET", body: "small-body"},
+		{method: "PUT", body: "small-body"},
+	}
+}
+
+// Each shutdown mode needs empty and backpressured bodies; method dispatch is shared.
+func httpStreamingServerTxCases(largeBody string) []struct{ method, path, body string } {
+	cases := []struct{ method, path, body string }{
+		{method: "GET", path: "/echo-stream", body: "small-body"},
+		{method: "PUT", path: "/echo-stream", body: "small-body"},
+	}
+	for _, path := range []string{"/echo-stream", "/echo-stream-drain", "/echo-stream-close"} {
+		for _, body := range []string{"", largeBody} {
+			cases = append(cases, struct{ method, path, body string }{"POST", path, body})
+		}
+	}
+	return cases
+}
+
+func httpStreamingInteropClients(vpp *VppInstance, major int, address, body string, handled <-chan error) {
+	file := "/tmp/http-interop-body"
+	AssertNil(vpp.Container.CreateFile(file, body))
+	version, scheme := "", "http"
+	if major > 1 {
+		version = fmt.Sprintf("http%d ", major)
+	}
+	if major == 3 {
+		scheme = "https"
+	}
+	uri := scheme + "://" + address + "/echo"
+	checksum := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+	for _, method := range []string{"post", "generic-put"} {
+		By(fmt.Sprintf("HTTP/%d %s: %d bytes", major, method, len(body)))
+		var output string
+		if method == "generic-put" {
+			output = vpp.Vppctl("http client %sput verbose timeout 5 fifo-size 4k file %s uri %s", version, file, uri)
+			AssertContains(output, "200 OK")
+			AssertContains(output, checksum)
+		} else {
+			output = vpp.Vppctl("http cli client %sstream method %s fifo-size 4 file %s uri %s", version, method, file, uri)
+			AssertEqual(checksum, strings.TrimSpace(output))
+		}
+		AssertNotContains(output, "discarded-trailer")
+		select {
+		case err := <-handled:
+			AssertNil(err)
+		case <-time.After(5 * time.Second):
+			Fail("HTTP peer did not finish the streamed request")
+		}
+	}
+}
+
+func Http1StreamingInteropTest(s *Http1Suite) {
+	for _, body := range []string{"", strings.Repeat("interoperable-stream!", 12000)} {
+		func() {
+			listener, err := net.Listen("tcp", net.JoinHostPort(s.HostAddr(), "0"))
+			AssertNil(err)
+			handled := make(chan error, 1)
+			server := &http.Server{Handler: httpStreamingInteropHandler(1, body, handled), ReadTimeout: 5 * time.Second}
+			defer server.Close()
+			go server.Serve(listener)
+			httpStreamingInteropClients(s.Containers.Vpp.VppInstance, 1, listener.Addr().String(), body, handled)
+		}()
+	}
+}
+
+func httpServerStreamingInterop(client *http.Client, major int, uri string, bodies ...string) {
+	defer client.CloseIdleConnections()
+	if len(bodies) == 0 {
+		bodies = []string{"", strings.Repeat("streamed\x00body\r\n", 90000)}
+	}
+	for _, body := range bodies {
+		By(fmt.Sprintf("Go HTTP/%d POST: %d bytes with request trailers", major, len(body)))
+		// Hide the reader's size from net/http to require EOF framing.
+		request, err := http.NewRequest("POST", uri+"/echo-stream", io.NopCloser(strings.NewReader(body)))
+		AssertNil(err)
+		request.ContentLength = -1
+		request.Trailer = http.Header{"X-Checksum": {"discarded-request-trailer"}}
+		response, err := client.Do(request)
+		AssertNil(err)
+		AssertEqual(major, response.ProtoMajor)
+		AssertEqual(http.StatusOK, response.StatusCode)
+		AssertEqual("", response.Header.Get("Content-Length"))
+		data, err := io.ReadAll(response.Body)
+		AssertNil(err)
+		AssertNil(response.Body.Close())
+		AssertEqual(len(body), len(data))
+		AssertEqual(sha256.Sum256([]byte(body)), sha256.Sum256(data))
+	}
+}
+
+func Http1ServerStreamingInteropTest(s *Http1Suite) {
+	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
+	AssertEmpty(s.Containers.Vpp.VppInstance.Vppctl("http cli server fifo-size 4 uri http://" + address))
+	client := &http.Client{Transport: &http.Transport{}, Timeout: 8 * time.Second}
+	httpServerStreamingInterop(client, 1, "http://"+address)
+}
 
 // helper interface for ip4/6 HttpClientGet tests
 type httpClientGetInterface interface {
@@ -332,6 +486,7 @@ func HttpCliTlsTest(s *VethsSuite) {
 	Log(o)
 	AssertContains(o, "<html>", "<html> not found in the result!")
 	AssertContains(o, "</html>", "</html> not found in the result!")
+	httpCliMethodsEndToEnd(s.Containers.ClientVpp.VppInstance, uri, "")
 }
 
 func HttpCliConnectErrorTest(s *VethsSuite) {
@@ -531,7 +686,7 @@ func HttpCliServerEchoTest(s *Http1Suite) {
 	vpp.Vppctl("http cli server fifo-size 4 uri http://" + address)
 	client := NewHttpClient(defaultHttpTimeout, false)
 	defer client.CloseIdleConnections()
-	for _, method := range []string{"GET", "POST", "PUT"} {
+	for _, method := range []string{"GET", "POST", "PUT", "DELETE", "PATCH"} {
 		for _, body := range []string{"", strings.Repeat("0123456789AbCdEf", 8*1024)} {
 			request, err := http.NewRequest(method, "http://"+address+"/echo", bytes.NewBufferString(body))
 			AssertNil(err)
@@ -543,6 +698,686 @@ func HttpCliServerEchoTest(s *Http1Suite) {
 			AssertNil(err)
 			AssertNil(response.Body.Close())
 			AssertEqual(body, string(data))
+		}
+	}
+}
+
+// Exercise the CLI server's echo routes and command policy through each HTTP version.
+func httpMethodsServerTest(client *http.Client, address string) {
+	defer client.CloseIdleConnections()
+	for _, method := range []string{"HEAD", "OPTIONS", "DELETE", "PATCH", "GET"} {
+		for _, body := range []string{"", strings.Repeat("method-body!", 12000)} {
+			request, err := http.NewRequest(method, address+"/echo", strings.NewReader(body))
+			AssertNil(err)
+			response, err := client.Do(request)
+			AssertNil(err)
+			AssertHttpStatus(response, http.StatusOK)
+			data, err := io.ReadAll(response.Body)
+			AssertNil(err)
+			AssertNil(response.Body.Close())
+			if method == "HEAD" {
+				AssertEmpty(data)
+				AssertHttpContentLength(response, int64(len(body)))
+				AssertEqual(1, len(response.Header.Values("Content-Length")))
+			} else if method == "OPTIONS" {
+				AssertEmpty(data)
+				AssertEqual("GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS", response.Header.Get("Allow"))
+			} else {
+				AssertEqual(body, string(data))
+			}
+		}
+	}
+
+	// Count unknown-length HEAD uploads across FIFO boundaries, including empty and large bodies.
+	for _, size := range []int{4095, 4096, 4097, 144000, 0} {
+		request, err := http.NewRequest("HEAD", address+"/echo",
+			io.NopCloser(strings.NewReader(strings.Repeat("x", size))))
+		AssertNil(err)
+		response, err := client.Do(request)
+		AssertNil(err)
+		AssertHttpStatus(response, http.StatusOK)
+		AssertHttpContentLength(response, int64(size))
+		AssertEqual(1, len(response.Header.Values("Content-Length")))
+		data, err := io.ReadAll(response.Body)
+		AssertNil(err)
+		AssertEmpty(data)
+		AssertNil(response.Body.Close())
+	}
+
+	request, err := http.NewRequest("GET", address+"/show/version", nil)
+	AssertNil(err)
+	request.Header.Set("Accept", "text/plain")
+	get, err := client.Do(request)
+	AssertNil(err)
+	AssertHttpStatus(get, http.StatusOK)
+	body, err := io.ReadAll(get.Body)
+	AssertNil(err)
+	AssertNil(get.Body.Close())
+	AssertNotEmpty(body)
+	request, err = http.NewRequest("HEAD", address+"/show/version", nil)
+	AssertNil(err)
+	request.Header.Set("Accept", "text/plain")
+	head, err := client.Do(request)
+	AssertNil(err)
+	AssertHttpStatus(head, http.StatusOK)
+	AssertHttpContentLength(head, int64(len(body)))
+	AssertEqual(1, len(head.Header.Values("Content-Length")))
+	AssertEqual(get.Header.Get("Content-Type"), head.Header.Get("Content-Type"))
+	body, err = io.ReadAll(head.Body)
+	AssertNil(err)
+	AssertEmpty(body)
+	AssertNil(head.Body.Close())
+	// HEAD of a streaming representation must finish without waiting for body bytes or EOF.
+	for _, path := range []string{"/echo-stream", "/echo-stream-close", "/echo-stream-drain"} {
+		request, err := http.NewRequest("HEAD", address+path, strings.NewReader("representation"))
+		AssertNil(err)
+		response, err := client.Do(request)
+		AssertNil(err)
+		AssertHttpStatus(response, http.StatusOK)
+		AssertHttpHeaderNotPresent(response, "Content-Length")
+		AssertEmpty(response.TransferEncoding)
+		data, err := io.ReadAll(response.Body)
+		AssertNil(err)
+		AssertEmpty(data)
+		AssertNil(response.Body.Close())
+	}
+	for _, path := range []string{"/", "/*", "/%2A", "/show/version", "/not-a-cli-command", "/echo", "/echo-stream", "/echo-stream-close", "/echo-stream-drain"} {
+		request, err := http.NewRequest("OPTIONS", address+path, strings.NewReader("options body"))
+		AssertNil(err)
+		response, err := client.Do(request)
+		AssertNil(err)
+		AssertHttpStatus(response, http.StatusOK)
+		allow := "GET, HEAD, OPTIONS"
+		if strings.HasPrefix(path, "/echo") {
+			allow = "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS"
+		}
+		AssertEqual(allow, response.Header.Get("Allow"))
+		body, err := io.ReadAll(response.Body)
+		AssertNil(err)
+		AssertEmpty(body)
+		AssertHttpContentLength(response, 0)
+		AssertNil(response.Body.Close())
+	}
+	for _, method := range []string{"POST", "PUT", "DELETE", "PATCH"} {
+		request, err := http.NewRequest(method, address+"/show/version", nil)
+		AssertNil(err)
+		response, err := client.Do(request)
+		AssertNil(err)
+		AssertHttpStatus(response, http.StatusMethodNotAllowed)
+		AssertEqual("GET, HEAD, OPTIONS", response.Header.Get("Allow"))
+		AssertNil(response.Body.Close())
+	}
+}
+
+func HttpCliOptionsStreamTest(s *Http1Suite) {
+	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
+	s.Containers.Vpp.VppInstance.Vppctl("http cli server fifo-size 4 uri http://" + address)
+	client := NewHttpClient(defaultHttpTimeout, false)
+	defer client.CloseIdleConnections()
+	for _, path := range []string{"/show/version", "/echo", "/echo-stream"} {
+		request, err := http.NewRequest("OPTIONS", "http://"+address+path,
+			io.NopCloser(strings.NewReader(strings.Repeat("options-body", 12000))))
+		AssertNil(err)
+		response, err := client.Do(request)
+		AssertNil(err)
+		AssertHttpStatus(response, http.StatusOK)
+		allow := "GET, HEAD, OPTIONS"
+		if strings.HasPrefix(path, "/echo") {
+			allow = "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS"
+		}
+		AssertEqual(allow, response.Header.Get("Allow"))
+		AssertEqual(true, response.Close)
+		AssertEmpty(response.TransferEncoding)
+		body, err := io.ReadAll(response.Body)
+		AssertNil(err)
+		AssertEmpty(body)
+		AssertNil(response.Body.Close())
+	}
+}
+
+func HttpCliHeadStreamCleanupTest(s *Http1Suite) {
+	vpp := s.Containers.Vpp.VppInstance
+	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
+	vpp.Vppctl("http cli server fifo-size 4 uri http://" + address)
+	activeFifos := func() int {
+		total := 0
+		for _, line := range strings.Split(vpp.Vppctl("show segment-manager segments"), "\n") {
+			if _, count, found := strings.Cut(line, "active fifos:"); found {
+				value, err := strconv.Atoi(strings.TrimSpace(count))
+				AssertNil(err)
+				total += value
+			}
+		}
+		return total
+	}
+	baselineSessions := vpp.Vppctl("show session")
+	baselineFifos := activeFifos()
+	for _, path := range []string{"/echo", "/echo-stream", "/echo-stream-close", "/echo-stream-drain", "/show/version", "/head-304", "/head-304-known"} {
+		for _, body := range []string{"", strings.Repeat("head-stream!", 12000)} {
+			By(fmt.Sprintf("chunked HEAD %s, upload bytes=%d", path, len(body)))
+			func() {
+				conn, err := net.DialTimeout("tcp", address, defaultHttpTimeout)
+				AssertNil(err)
+				defer conn.Close()
+				AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+				_, err = fmt.Fprintf(conn, "HEAD %s HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n", path)
+				AssertNil(err)
+				_, err = io.WriteString(conn, httpCliChunkedBody(body))
+				AssertNil(err)
+				reader := bufio.NewReader(conn)
+				response, err := http.ReadResponse(reader, &http.Request{Method: "HEAD"})
+				AssertNil(err)
+				status := http.StatusOK
+				if strings.HasPrefix(path, "/head-304") {
+					status = http.StatusNotModified
+				}
+				AssertHttpStatus(response, status)
+				AssertEmpty(response.TransferEncoding)
+				if path == "/echo" {
+					AssertHttpContentLength(response, int64(len(body)))
+				} else if path == "/head-304-known" {
+					AssertHttpContentLength(response, 42)
+				} else if strings.HasPrefix(path, "/echo-stream") || path == "/head-304" {
+					AssertHttpHeaderNotPresent(response, "Content-Length")
+				} else {
+					AssertEqual(true, response.ContentLength > 0)
+				}
+				AssertNil(response.Body.Close())
+				_, err = reader.ReadByte()
+				AssertEqual(io.EOF, err, "streamed HEAD must close without body bytes")
+			}()
+		}
+	}
+	var sessions string
+	var fifos int
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+		sessions = vpp.Vppctl("show session")
+		fifos = activeFifos()
+		if sessions == baselineSessions && fifos == baselineFifos {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	AssertEqual(baselineSessions, sessions, "application and transport sessions must be released")
+	AssertEqual(baselineFifos, fifos, "application and transport FIFOs must be released")
+}
+
+func HttpMethodsTest(s *Http1Suite) {
+	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
+	s.Containers.Vpp.VppInstance.Vppctl("http cli server fifo-size 4 uri http://" + address)
+	httpMethodsServerTest(NewHttpClient(defaultHttpTimeout, false), "http://"+address)
+}
+
+func HttpMethodsFragmentedTest(s *Http1Suite) {
+	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
+	s.Containers.Vpp.VppInstance.Vppctl("http cli server fifo-size 4 uri http://" + address)
+	conn, err := net.DialTimeout("tcp", address, defaultHttpTimeout)
+	AssertNil(err)
+	defer conn.Close()
+	reader := bufio.NewReader(conn)
+	for _, method := range []string{"HEAD", "OPTIONS", "DELETE", "PATCH", "GET"} {
+		line := method + " /echo HTTP/1.1\r\n"
+		check := func(parts []string) {
+			for _, part := range parts {
+				_, err := io.WriteString(conn, part)
+				AssertNil(err)
+				time.Sleep(10 * time.Millisecond)
+			}
+			_, err := io.WriteString(conn, "Host: example.com\r\nContent-Length: 4\r\n\r\nping")
+			AssertNil(err)
+			AssertNil(conn.SetReadDeadline(time.Now().Add(defaultHttpTimeout)))
+			response, err := http.ReadResponse(reader, &http.Request{Method: method})
+			AssertNil(err)
+			AssertHttpStatus(response, http.StatusOK)
+			body, err := io.ReadAll(response.Body)
+			AssertNil(err)
+			AssertNil(response.Body.Close())
+			if method == "HEAD" || method == "OPTIONS" {
+				AssertEmpty(body)
+			} else {
+				AssertEqual("ping", string(body))
+			}
+		}
+		check([]string{line})
+		for split := 1; split < len(line); split++ {
+			check([]string{line[:split], line[split:]})
+		}
+		parts := make([]string, len(line))
+		for i := range line {
+			parts[i] = line[i : i+1]
+		}
+		check(parts)
+	}
+	// A preserved '*' reaches the CLI application's server-wide OPTIONS handler.
+	_, err = io.WriteString(conn, "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	AssertNil(err)
+	response, err := http.ReadResponse(reader, nil)
+	AssertNil(err)
+	AssertHttpStatus(response, http.StatusOK)
+	AssertEqual("GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS", response.Header.Get("Allow"))
+	AssertNil(response.Body.Close())
+}
+
+func HttpMethodsClientTest(s *Http1Suite) {
+	address := net.JoinHostPort(s.HostAddr(), s.Ports.Http)
+	server := golangServer(address, "http")
+	defer server.Close()
+	for _, method := range []string{"HEAD", "OPTIONS", "DELETE", "PATCH"} {
+		for i := 0; i < 2; i++ {
+			expected := method
+			server.AppendHandlers(func(w http.ResponseWriter, r *http.Request) {
+				AssertEqual(expected, r.Method)
+				AssertEqual("/echo", r.URL.Path)
+				body, err := io.ReadAll(r.Body)
+				AssertNil(err)
+				AssertEmpty(body)
+				// A HEAD length describes GET data and must not cause a body wait.
+				w.Header().Set("Content-Length", "4")
+				if r.Method != "HEAD" {
+					_, err = io.WriteString(w, "done")
+					AssertNil(err)
+				}
+			})
+		}
+	}
+	server.Start()
+	for _, method := range []string{"HEAD", "OPTIONS", "DELETE", "PATCH"} {
+		for _, options := range []string{"", "use-ptr"} {
+			output := s.Containers.Vpp.VppInstance.Vppctl("http cli client method %s %s uri http://%s/echo",
+				strings.ToLower(method), options, address)
+			if method == "HEAD" {
+				AssertEmpty(strings.TrimSpace(output))
+			} else {
+				AssertEqual("done", strings.TrimSpace(output))
+			}
+		}
+	}
+	AssertEqual(8, len(server.ReceivedRequests()))
+}
+
+type httpResponseTestCase struct {
+	name, method, interim string
+	finish                string
+	headers               [][2]string
+	body                  string
+	fragmented, reject    bool
+}
+
+func httpResponseTestCases(group string) []httpResponseTestCase {
+	var cases []httpResponseTestCase
+	if group == "head-end" {
+		for _, finish := range []string{"reset", "timeout", "data"} {
+			item := httpResponseTestCase{name: "HEAD before " + finish,
+				method: "HEAD", finish: finish, headers: [][2]string{{"content-length", "42"}}}
+			if finish == "data" {
+				item.body = "bad"
+			}
+			cases = append(cases, item)
+		}
+		return cases
+	}
+	if group == "interim" {
+		for _, method := range []string{"HEAD", "GET"} {
+			for _, interim := range []string{"100", "103"} {
+				for _, fragmented := range []bool{false, true} {
+					body := ""
+					if method == "GET" {
+						body = "final"
+					}
+					cases = append(cases, httpResponseTestCase{
+						name:   fmt.Sprintf("%s interim=%s fragmented=%t", method, interim, fragmented),
+						method: method, interim: interim, fragmented: fragmented, body: body,
+						headers: [][2]string{{"content-length", "5"}, {"content-type", "text/plain"}},
+					})
+				}
+			}
+		}
+		return cases
+	}
+	cases = append(cases, httpResponseTestCase{name: "HEAD without response headers", method: "HEAD"})
+	// Apply the same numeric validation across versions, including decimal u64 overflow.
+	for _, value := range []string{"absent", "0", "1", "4294967295", "4294967296", "18446744073709551614", "18446744073709551615", "", "x", "-1", "18446744073709551616"} {
+		item := httpResponseTestCase{name: fmt.Sprintf("HEAD Content-Length=%q", value), method: "HEAD",
+			reject:  value == "" || value == "x" || value == "-1" || value == "18446744073709551616",
+			headers: [][2]string{{"content-type", "text/plain"}}}
+		if value != "absent" {
+			item.headers = append(item.headers, [2]string{"content-length", value})
+		}
+		cases = append(cases, item)
+	}
+	return cases
+}
+
+func httpResponseTestPassed(tc httpResponseTestCase, output string, wireErr error) bool {
+	Log("case=%s reject=%t output=%q wire_error=%v", tc.name, tc.reject, output, wireErr)
+	if wireErr != nil {
+		return false
+	}
+	if tc.finish != "" {
+		// HTTP inactivity and the CLI wait timer can expire in either order.
+		failed := strings.Contains(output, "transport closed") ||
+			(tc.finish == "timeout" && strings.Contains(output, "timeout"))
+		return failed && !strings.Contains(output, "200 OK")
+	}
+	if tc.reject {
+		return strings.Contains(output, "transport closed")
+	}
+	if tc.method == "HEAD" {
+		length := "unknown"
+		for _, header := range tc.headers {
+			if header[0] == "content-length" {
+				length = header[1]
+			}
+		}
+		matched := false
+		for _, line := range strings.Split(output, "\n") {
+			if strings.TrimSpace(line) == "* representation length: "+length {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return strings.Contains(output, "200 OK") && !strings.Contains(output, "transport closed") &&
+		!strings.Contains(output, "timeout") && (tc.body == "" || strings.Contains(output, tc.body))
+}
+
+func httpResponseTests(s *Http1Suite, group string) {
+	listener, err := net.Listen("tcp", net.JoinHostPort(s.HostAddr(), s.Ports.Http))
+	AssertNil(err)
+	defer listener.Close()
+	var failures []string
+	for _, tc := range httpResponseTestCases(group) {
+		AssertNil(listener.(*net.TCPListener).SetDeadline(time.Now().Add(defaultHttpTimeout)))
+		done, release := make(chan error, 1), make(chan struct{})
+		go func() {
+			done <- func() error {
+				conn, err := listener.Accept()
+				if err != nil {
+					return err
+				}
+				defer conn.Close()
+				if err = conn.SetDeadline(time.Now().Add(defaultHttpTimeout)); err != nil {
+					return err
+				}
+				request, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return err
+				}
+				if request.Method != tc.method {
+					return fmt.Errorf("method %s, expected %s", request.Method, tc.method)
+				}
+				final := "HTTP/1.1 200 OK\r\n"
+				for _, header := range tc.headers {
+					final += header[0] + ": " + header[1] + "\r\n"
+				}
+				final += "\r\n" + tc.body
+				interim := ""
+				if tc.interim != "" {
+					interim = "HTTP/1.1 " + tc.interim + " Interim\r\n\r\n"
+				}
+				if tc.fragmented {
+					if _, err = io.WriteString(conn, interim); err != nil {
+						return err
+					}
+					time.Sleep(100 * time.Millisecond)
+					interim = ""
+				}
+				if _, err = io.WriteString(conn, interim+final); err != nil {
+					return err
+				}
+				<-release
+				return nil
+			}()
+		}()
+		method := ""
+		if tc.method == "HEAD" {
+			method = "head"
+		}
+		output := s.Containers.Vpp.VppInstance.Vppctl("http client %s http1 verbose timeout 1 uri http://%s/test", method, listener.Addr().String())
+		close(release)
+		if !httpResponseTestPassed(tc, output, <-done) {
+			failures = append(failures, tc.name)
+		}
+	}
+	AssertEmpty(failures, "all response cases must satisfy framing and validation invariants")
+}
+
+func HttpInterimResponsesTest(s *Http1Suite) { httpResponseTests(s, "interim") }
+
+func HttpHeadContentLengthTest(s *Http1Suite) { httpResponseTests(s, "length") }
+
+func HttpHeadClientReuseTest(s *Http1Suite) {
+	listener, err := net.Listen("tcp", net.JoinHostPort(s.HostAddr(), s.Ports.Http))
+	AssertNil(err)
+	defer listener.Close()
+	AssertNil(listener.(*net.TCPListener).SetDeadline(time.Now().Add(defaultHttpTimeout)))
+	done := make(chan error, 1)
+	go func() {
+		done <- func() error {
+			conn, err := listener.Accept()
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			if err = conn.SetDeadline(time.Now().Add(defaultHttpTimeout)); err != nil {
+				return err
+			}
+			reader := bufio.NewReader(conn)
+			for i := 0; i < 2; i++ {
+				request, err := http.ReadRequest(reader)
+				if err != nil {
+					return err
+				}
+				if request.Method != "HEAD" {
+					return fmt.Errorf("expected HEAD, got %s", request.Method)
+				}
+				if _, err = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"); err != nil {
+					return err
+				}
+			}
+			return nil
+		}()
+	}()
+	output := s.Containers.Vpp.VppInstance.Vppctl("http client head http1 repeat 2 timeout 1 uri http://%s/test", listener.Addr().String())
+	Log(output)
+	AssertNil(<-done)
+	AssertContains(output, "2 request(s)")
+}
+
+func HttpHeadResponseFramingTest(s *Http1Suite) {
+	for _, metadata := range []string{"", "Content-Length: 0\r\n", "Content-Length: 1\r\n",
+		"Content-Length: 18446744073709551615\r\n", "Transfer-Encoding: chunked\r\n"} {
+		for _, fin := range []bool{false, true} {
+			output := httpCliClientRawReply(s, "http cli client method head", func(conn *net.TCPConn) error {
+				headers := "HTTP/1.1 200 OK\r\n" + metadata + "\r\n"
+				if _, err := io.WriteString(conn, headers[:len(headers)-1]); err != nil {
+					return err
+				}
+				time.Sleep(10 * time.Millisecond)
+				if _, err := io.WriteString(conn, headers[len(headers)-1:]); err != nil {
+					return err
+				}
+				if fin {
+					return conn.CloseWrite()
+				}
+				return nil
+			})
+			AssertEmpty(strings.TrimSpace(output))
+		}
+	}
+	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
+	s.Containers.Vpp.VppInstance.Vppctl("http cli server fifo-size 4 uri http://" + address)
+	conn, err := net.DialTimeout("tcp", address, defaultHttpTimeout)
+	AssertNil(err)
+	defer conn.Close()
+	AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+	reader := bufio.NewReader(conn)
+	upload := "xGET /show/version HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	largeUpload := strings.Repeat("x", 8193)
+	for _, path := range []string{"/head-304", "/head-304-known"} {
+		for _, tc := range []struct {
+			body     string
+			buffered int
+		}{
+			{"", 0},
+			{upload, len(upload)},
+			{upload, 0},
+			{upload, 1},
+			{upload, len(upload) - 1},
+			{largeUpload, 4095},
+			{largeUpload, 4096},
+			{largeUpload, 4097},
+		} {
+			By(fmt.Sprintf("HEAD 304 %s, upload=%d, buffered=%d", path, len(tc.body), tc.buffered))
+			AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+			_, err = fmt.Fprintf(conn, "HEAD %s HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n%s", path, len(tc.body), tc.body[:tc.buffered])
+			AssertNil(err)
+			if tc.buffered < len(tc.body) {
+				AssertNil(conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)))
+				_, err = reader.Peek(1)
+				var timeout net.Error
+				AssertEqual(true, errors.As(err, &timeout) && timeout.Timeout(),
+					"HEAD 304 must wait for the entire declared request body")
+				AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+				_, err = io.WriteString(conn, tc.body[tc.buffered:])
+				AssertNil(err)
+			}
+			response, err := http.ReadResponse(reader, &http.Request{Method: "HEAD"})
+			AssertNil(err)
+			AssertHttpStatus(response, http.StatusNotModified)
+			if path == "/head-304-known" {
+				AssertEqual([]string{"42"}, response.Header.Values("Content-Length"))
+			} else {
+				AssertHttpHeaderNotPresent(response, "Content-Length")
+			}
+			AssertEmpty(response.TransferEncoding)
+			AssertEqual(false, response.Close)
+			AssertNil(response.Body.Close())
+			_, err = io.WriteString(conn, "GET /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nping")
+			AssertNil(err)
+			response, err = http.ReadResponse(reader, nil)
+			AssertNil(err)
+			AssertHttpStatus(response, http.StatusOK)
+			body, err := io.ReadAll(response.Body)
+			AssertNil(err)
+			AssertEqual("ping", string(body), "a reused connection must have no HEAD body or chunk terminator")
+			AssertNil(response.Body.Close())
+		}
+	}
+	_, err = io.WriteString(conn, "HEAD /echo-stream HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	AssertNil(err)
+	response, err := http.ReadResponse(reader, &http.Request{Method: "HEAD"})
+	AssertNil(err)
+	AssertHttpStatus(response, http.StatusOK)
+	AssertHttpHeaderNotPresent(response, "Content-Length")
+	AssertEmpty(response.TransferEncoding)
+	AssertNil(response.Body.Close())
+	// A following response also proves there was no HEAD body or chunk terminator.
+	_, err = io.WriteString(conn, "GET /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nping")
+	AssertNil(err)
+	response, err = http.ReadResponse(reader, nil)
+	AssertNil(err)
+	AssertHttpStatus(response, http.StatusOK)
+	body, err := io.ReadAll(response.Body)
+	AssertNil(err)
+	AssertEqual("ping", string(body))
+	AssertNil(response.Body.Close())
+	for _, representation := range []string{"", "x", strings.Repeat("metadata-only", 10000)} {
+		_, err = fmt.Fprintf(conn, "HEAD /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n%s", len(representation), representation)
+		AssertNil(err)
+		response, err = http.ReadResponse(reader, &http.Request{Method: "HEAD"})
+		AssertNil(err)
+		AssertHttpStatus(response, http.StatusOK)
+		AssertHttpContentLength(response, int64(len(representation)))
+		AssertNil(response.Body.Close())
+		_, err = io.WriteString(conn, "GET /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nping")
+		AssertNil(err)
+		response, err = http.ReadResponse(reader, nil)
+		AssertNil(err)
+		AssertHttpStatus(response, http.StatusOK)
+		body, err = io.ReadAll(response.Body)
+		AssertNil(err)
+		AssertEqual("ping", string(body))
+		AssertNil(response.Body.Close())
+	}
+	var commandLength int64
+	for _, method := range []string{"GET", "HEAD"} {
+		for _, path := range []string{"/echo-stream", "/echo-stream-close", "/echo-stream-drain"} {
+			By(fmt.Sprintf("reuse after HEAD %s for %s /show/version", path, method))
+			_, err = fmt.Fprintf(conn, "HEAD %s HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nping", path)
+			AssertNil(err)
+			response, err = http.ReadResponse(reader, &http.Request{Method: "HEAD"})
+			AssertNil(err)
+			AssertHttpStatus(response, http.StatusOK)
+			AssertHttpHeaderNotPresent(response, "Content-Length")
+			AssertEmpty(response.TransferEncoding)
+			AssertEqual(false, response.Close)
+			AssertNil(response.Body.Close())
+			_, err = fmt.Fprintf(conn, "%s /show/version HTTP/1.1\r\nHost: example.com\r\nAccept: text/plain\r\n\r\n", method)
+			AssertNil(err)
+			response, err = http.ReadResponse(reader, &http.Request{Method: method})
+			AssertNil(err)
+			AssertHttpStatus(response, http.StatusOK)
+			AssertEmpty(response.TransferEncoding)
+			AssertEqual(false, response.Close)
+			body, err = io.ReadAll(response.Body)
+			AssertNil(err)
+			AssertNil(response.Body.Close())
+			if method == "GET" {
+				AssertNotEmpty(body)
+				commandLength = int64(len(body))
+			} else {
+				AssertEmpty(body)
+			}
+			AssertHttpContentLength(response, commandLength)
+		}
+	}
+}
+
+func httpMethodsClientHandler(version int, observed chan<- string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer GinkgoRecover()
+		AssertEqual(version, r.ProtoMajor)
+		AssertEqual("/echo", r.URL.Path)
+		body, err := io.ReadAll(r.Body)
+		AssertNil(err)
+		observed <- r.Method + ":" + string(body)
+		w.Header().Set("Content-Length", "4")
+		if r.Method != "HEAD" {
+			_, err = io.WriteString(w, "done")
+			AssertNil(err)
+		}
+	})
+}
+
+func httpMethodsClientRun(vpp *VppInstance, address, options string, observed <-chan string) {
+	for _, method := range []string{"HEAD", "OPTIONS", "DELETE", "PATCH"} {
+		for _, body := range []string{"", "payload"} {
+			if method == "HEAD" && body != "" {
+				continue
+			}
+			for _, dataType := range []string{"", "use-ptr"} {
+				data := ""
+				if body != "" {
+					data = "data " + body
+				}
+				output := vpp.Vppctl("http cli client method %s %s %s %s uri https://%s/echo",
+					strings.ToLower(method), dataType, options, data, address)
+				if method == "HEAD" {
+					AssertEmpty(strings.TrimSpace(output))
+				} else {
+					AssertEqual("done", strings.TrimSpace(output))
+				}
+				select {
+				case received := <-observed:
+					AssertEqual(method+":"+body, received)
+				case <-time.After(defaultHttpTimeout):
+					Fail("server did not receive method " + method)
+				}
+			}
 		}
 	}
 }
@@ -768,6 +1603,128 @@ func HttpCliClientEarlyResponseFinTest(s *Http1Suite) {
 	AssertNotContains(vpp.Vppctl("show http stats"), "connections timeout")
 }
 
+func HttpCliClientInterimUploadTest(s *Http1Suite) {
+	vpp := s.Containers.Vpp.VppInstance
+	upload := strings.Repeat("interim-upload!", 131072)
+	file := "/tmp/http-cli-interim-upload.txt"
+	AssertNil(vpp.Container.CreateFile(file, upload))
+	continueResponse := "HTTP/1.1 100 Continue\r\n\r\n"
+	hints := "HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n"
+	byteParts := strings.Split(hints, "")
+	for _, options := range []string{"", "use-ptr", "stream tx-delay 0.001", "stream eof-after-drain tx-delay 0.001"} {
+		for _, tc := range []struct {
+			name   string
+			parts  []string
+			finish string
+			want   string
+		}{
+			{"hints", []string{hints}, "", "complete"},
+			{"continue", []string{continueResponse}, "", "complete"},
+			{"coalesced", []string{continueResponse + hints}, "", "complete"},
+			{"separate", []string{continueResponse, hints}, "", "complete"},
+			{"fragmented", []string{"HTTP/1.1 10", "3 Early Hints\r", "\nLink: </style", ".css>\r\n\r", "\n"}, "", "complete"},
+			{"bytewise", byteParts, "", "complete"},
+			{"fin", []string{hints}, "fin", "transport closed"},
+			{"status-fin", []string{hints + "HTTP/1.1 10"}, "fin", "transport closed"},
+			{"headers-fin", []string{"HTTP/1.1 103 Early Hints\r\nLink:"}, "fin", "transport closed"},
+			{"reset", []string{hints}, "reset", "transport closed"},
+			{"malformed", []string{hints + "HTTP/1.1 103 Early Hints\r\nbad\r\n\r\n"}, "drain", "transport closed"},
+			{"reject", []string{hints + "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"}, "drain", "413"},
+			{"reject-fragmented", []string{hints, "HTTP/1.1 413 Content Too Large\r\nContent-Len", "gth: 0\r\n\r\n"}, "drain", "413"},
+		} {
+			Log("interim upload: options=%q, response=%s", options, tc.name)
+			func() {
+				listener, err := net.Listen("tcp", net.JoinHostPort(s.HostAddr(), "0"))
+				AssertNil(err)
+				defer listener.Close()
+				AssertNil(listener.(*net.TCPListener).SetDeadline(time.Now().Add(defaultHttpTimeout)))
+				finished := make(chan error, 1)
+				clientFinished := make(chan struct{})
+				go func() {
+					finished <- func() error {
+						conn, err := listener.Accept()
+						if err != nil {
+							return err
+						}
+						defer conn.Close()
+						tcp := conn.(*net.TCPConn)
+						if err = tcp.SetReadBuffer(4096); err != nil {
+							return err
+						}
+						if err = conn.SetDeadline(time.Now().Add(defaultHttpTimeout)); err != nil {
+							return err
+						}
+						reader := bufio.NewReader(conn)
+						request, err := http.ReadRequest(reader)
+						if err != nil {
+							return err
+						}
+						if strings.Contains(options, "stream") {
+							if len(request.TransferEncoding) != 1 || request.TransferEncoding[0] != "chunked" {
+								return fmt.Errorf("expected chunked upload, got %v", request.TransferEncoding)
+							}
+						} else if request.ContentLength != int64(len(upload)) {
+							return fmt.Errorf("unexpected upload length %d", request.ContentLength)
+						}
+						// Keep the receive window small until the client processes the interim response.
+						for _, part := range tc.parts {
+							if _, err = io.WriteString(conn, part); err != nil {
+								return err
+							}
+							time.Sleep(5 * time.Millisecond)
+						}
+						time.Sleep(25 * time.Millisecond)
+						if tc.finish == "reset" {
+							return tcp.SetLinger(0)
+						}
+						if tc.finish == "fin" {
+							if err = tcp.CloseWrite(); err != nil {
+								return err
+							}
+						}
+						if err = tcp.SetReadBuffer(1024 * 1024); err != nil {
+							return err
+						}
+						if tc.finish != "" {
+							go func() {
+								<-clientFinished
+								conn.Close()
+							}()
+							n, err := io.Copy(io.Discard, reader)
+							if err != nil && !errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, net.ErrClosed) {
+								return err
+							}
+							if n >= int64(len(upload)) {
+								return fmt.Errorf("failure did not interrupt upload: received %d bytes", n)
+							}
+							return nil
+						}
+						data, err := io.ReadAll(request.Body)
+						if err != nil {
+							return fmt.Errorf("upload after interim response: received %d bytes: %w", len(data), err)
+						}
+						if string(data) != upload {
+							return fmt.Errorf("upload after interim response differs: received %d bytes", len(data))
+						}
+						_, err = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ncomplete")
+						return err
+					}()
+				}()
+				output := vpp.Vppctl("http cli client %s method post file %s fifo-size 4 uri http://%s/test",
+					options, file, listener.Addr().String())
+				close(clientFinished)
+				AssertNil(<-finished)
+				AssertNotContains(output, "timeout")
+				if tc.finish == "" {
+					AssertEqual(tc.want, strings.TrimSpace(output))
+				} else {
+					AssertContains(output, tc.want)
+				}
+			}()
+		}
+	}
+}
+
 func HttpCliClientStreamWireTest(s *Http1Suite) {
 	vpp := s.Containers.Vpp.VppInstance
 	address := net.JoinHostPort(s.HostAddr(), s.Ports.Http)
@@ -820,6 +1777,7 @@ func httpCliClientRawReply(s *Http1Suite, command string, reply func(*net.TCPCon
 	listener, err := net.Listen("tcp", net.JoinHostPort(s.HostAddr(), s.Ports.Http))
 	AssertNil(err)
 	defer listener.Close()
+	AssertNil(listener.(*net.TCPListener).SetDeadline(time.Now().Add(defaultHttpTimeout)))
 	finished := make(chan error, 1)
 	go func() {
 		finished <- func() error {
@@ -1445,6 +2403,29 @@ func HttpCliServerChunkedCliTest(s *Http1Suite) {
 	}
 }
 
+func httpCliMethodsEndToEnd(client *VppInstance, uri, transportOptions string) {
+	for _, method := range []string{"head", "options", "delete", "patch"} {
+		for _, dataType := range []string{"", "use-ptr"} {
+			output := client.Vppctl("http cli client %s method %s %s data method-payload fifo-size 4 uri %s/echo",
+				transportOptions, method, dataType, uri)
+			if method == "head" || method == "options" {
+				AssertEmpty(strings.TrimSpace(output))
+			} else {
+				AssertEqual("method-payload", strings.TrimSpace(output))
+			}
+			output = client.Vppctl("http cli client %s method %s %s uri %s/show/version",
+				transportOptions, method, dataType, uri)
+			if method == "head" || method == "options" {
+				AssertEmpty(strings.TrimSpace(output))
+			} else {
+				AssertContains(output, "405 Method Not Allowed")
+			}
+		}
+	}
+	output := client.Vppctl("http cli client %s uri %s/show/version", transportOptions, uri)
+	AssertContains(output, "<html>")
+}
+
 func HttpCliEchoTest(s *VethsSuite) {
 	server := s.Containers.ServerVpp.VppInstance
 	client := s.Containers.ClientVpp.VppInstance
@@ -1452,7 +2433,7 @@ func HttpCliEchoTest(s *VethsSuite) {
 	server.Vppctl("http cli server fifo-size 4 uri http://" + address)
 	body := strings.Repeat("0123456789AbCdEf", 8*1024)
 	AssertNil(client.Container.CreateFile("/tmp/http-cli-echo.txt", body))
-	for _, method := range []string{"get", "post", "put"} {
+	for _, method := range []string{"get", "post", "put", "delete", "patch"} {
 		for _, options := range []string{"", "use-ptr", "stream"} {
 			for _, target := range []string{"/echo", "/echo-stream", "/echo-stream-close", "/echo-stream-drain"} {
 				output := client.Vppctl("http cli client method %s file /tmp/http-cli-echo.txt fifo-size 4 %s uri http://%s%s",
@@ -1461,6 +2442,7 @@ func HttpCliEchoTest(s *VethsSuite) {
 			}
 		}
 	}
+	httpCliMethodsEndToEnd(client, "http://"+address, "")
 }
 
 func HttpClientTest(s *Http1Suite) {
@@ -1703,10 +2685,16 @@ func HttpClientInvalidHeaderNameTest(s *Http1Suite) {
 	l, err := net.Listen("tcp", serverAddress+":80")
 	AssertNil(err, fmt.Sprint(err))
 	defer l.Close()
+	releasePeer := make(chan struct{})
+	defer close(releasePeer)
 	go func() {
 		b := make([]byte, 512)
 		conn, err := l.Accept()
 		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(defaultHttpTimeout)); err != nil {
 			return
 		}
 		_, err = conn.Read(b)
@@ -1717,32 +2705,26 @@ func HttpClientInvalidHeaderNameTest(s *Http1Suite) {
 		if err != nil {
 			return
 		}
+		// Keep the peer open so the VPP client must expire FIN_WAIT_2.
+		<-releasePeer
 	}()
 	uri := "http://" + serverAddress + "/index.html"
 	vpp := s.Containers.Vpp.VppInstance
+	baseline := vpp.Vppctl("show session")
 	o := vpp.Vppctl("http client uri " + uri + " timeout 5")
 	Log(o)
 	AssertContains(o, "transport closed")
 
-	/* wait until cleanup to be sure we don't crash */
-	httpCleanupDone := false
-	tcpSessionCleanupDone := false
+	var sessions string
 	for range 60 {
-		o := vpp.Vppctl("show session verbose 2")
-		if !strings.Contains(o, "[T]") {
-			tcpSessionCleanupDone = true
-		}
-		if !strings.Contains(o, "[H1]") {
-			httpCleanupDone = true
-		}
-		if httpCleanupDone && tcpSessionCleanupDone {
-			Log(o)
+		sessions = vpp.Vppctl("show session")
+		if sessions == baseline {
 			break
 		}
 		time.Sleep(1 * time.Second)
 	}
-	AssertEqual(true, tcpSessionCleanupDone, "TCP session not cleanup")
-	AssertEqual(true, httpCleanupDone, "HTTP not cleanup")
+	AssertEqual(baseline, sessions, "TCP and HTTP sessions must be freed")
+	AssertContains(vpp.Vppctl("show tcp stats"), " 1 timeout fin-wait-2")
 	o = vpp.Vppctl("show http stats")
 	Log(o)
 	AssertContains(o, "1 connections protocol error")
@@ -1768,6 +2750,32 @@ func HttpClientErrRespTest(s *Http1Suite) {
 
 	Log(o)
 	AssertContains(o, "404: Not Found", "error not found in the result!")
+}
+
+func HttpClientEmptyContentLengthResponseTest(s *Http1Suite) {
+	output := httpCliClientRawReply(s, "http client verbose timeout 5", func(conn *net.TCPConn) error {
+		_, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\n")
+		return err
+	})
+	Log(output)
+	AssertNotContains(output, "HTTP/1.1 200 OK", "empty Content-Length response must be discarded")
+}
+
+func HttpClientDuplicateHeadersTest(s *Http1Suite) {
+	for _, name := range []string{"Content-Length", "Host"} {
+		value := "0"
+		if name == "Host" {
+			value = "example.com"
+		}
+		for _, values := range [][2]string{{value, ""}, {"", value}, {value, value}, {value, "1"}} {
+			By(fmt.Sprintf("duplicate response %s: %q", name, values))
+			output := httpCliClientRawReply(s, "http client verbose timeout 5", func(conn *net.TCPConn) error {
+				_, err := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\n%s: %s\r\n%s: %s\r\n\r\n", name, values[0], strings.ToLower(name), values[1])
+				return err
+			})
+			AssertNotContains(output, "HTTP/1.1 200 OK", "duplicate response header must be discarded")
+		}
+	}
 }
 
 func httpClientPostFormTest(s *Http1Suite, usePtr bool) {
@@ -2479,7 +3487,7 @@ func HttpCliMethodNotAllowedTest(s *Http1Suite) {
 	defer resp.Body.Close()
 	Log(DumpHttpResp(resp, true))
 	AssertHttpStatus(resp, 405)
-	AssertHttpHeaderWithValue(resp, "Allow", "GET", "server MUST generate an Allow header")
+	AssertHttpHeaderWithValue(resp, "Allow", "GET, HEAD, OPTIONS", "server MUST generate an Allow header")
 	AssertHttpHeaderNotPresent(resp, "Content-Type")
 	AssertHttpContentLength(resp, int64(0))
 }
@@ -2750,21 +3758,60 @@ func HttpFragmentedH2PrefaceTest(s *Http1Suite) {
 	AssertNotContains(vpp.Vppctl("show http stats"), "connections protocol error")
 }
 
+func httpConnectionStatTotal(stats, name string) int {
+	total := 0
+	for line := range strings.SplitSeq(stats, "\n") {
+		if count, found := strings.CutSuffix(strings.TrimSpace(line), " "+name); found {
+			value, err := strconv.Atoi(count)
+			AssertNil(err, stats)
+			total += value
+		}
+	}
+	return total
+}
+
 func HttpTimerSessionDisable(s *Http1Suite) {
 	vpp := s.Containers.Vpp.VppInstance
-	serverAddress := s.VppAddr() + ":" + s.Ports.Http
-	Log(vpp.Vppctl("http static server www-root " + wwwRootPath + " uri tcp://" + serverAddress))
-	time.Sleep(250 * time.Millisecond)
-	resp := vpp.Vppctl("show node http-timer-process")
-	AssertContains(resp, "node http-timer-process, type process, state \"any wait\"")
-	vpp.Vppctl("session disable")
-	time.Sleep(1 * time.Second)
-	resp = vpp.Vppctl("show node http-timer-process")
-	AssertContains(resp, "node http-timer-process, type process, state \"not started\"")
-	vpp.Vppctl("session enable")
-	time.Sleep(100 * time.Millisecond)
-	resp = vpp.Vppctl("show node http-timer-process")
-	AssertContains(resp, "node http-timer-process, type process, state \"any wait\"")
+	// Make both accepts use the same timer wheel so the new connection
+	// exercises any timers left on the original wheel after re-enable.
+	for queue := range vpp.CpuConfig.NumWorkers {
+		AssertEmpty(vpp.Vppctl("set interface rx-placement %s queue %d worker 0", s.VppIfName(), queue))
+	}
+
+	openIdleConn := func(address string) *bufio.Reader {
+		conn, err := net.DialTimeout("tcp", address, defaultHttpTimeout)
+		AssertNil(err)
+		DeferCleanup(conn.Close)
+		AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+		_, err = fmt.Fprintf(conn, "GET /version.json HTTP/1.1\r\nHost: %s\r\n\r\n", address)
+		AssertNil(err)
+		reader := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(reader, nil)
+		AssertNil(err)
+		AssertEqual(http.StatusOK, resp.StatusCode)
+		_, err = io.Copy(io.Discard, resp.Body)
+		AssertNil(err)
+		AssertNil(resp.Body.Close())
+		AssertNil(conn.SetReadDeadline(time.Now().Add(defaultHttpTimeout)))
+		return reader
+	}
+
+	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
+	Log(vpp.Vppctl("http static server uri tcp://%s url-handlers keepalive-timeout 5", address))
+	openIdleConn(address)
+	AssertNotContains(vpp.Vppctl("show http stats"), "connections timeout")
+
+	Log(vpp.Vppctl("session disable"))
+	Log(vpp.Vppctl("session enable"))
+
+	// Keep the original connection idle while testing a new listener. Its
+	// earlier timeout would have been counted by the time the new one expires.
+	address = net.JoinHostPort(s.VppAddr(), s.Ports.Https)
+	Log(vpp.Vppctl("http static listener add uri tcp://%s url-handlers keepalive-timeout 6", address))
+	reader := openIdleConn(address)
+	_, err := reader.ReadByte()
+	AssertMatchError(err, io.EOF, "new connection did not time out after re-enable")
+	AssertEqual(1, httpConnectionStatTotal(vpp.Vppctl("show http stats"), "connections timeout"))
 }
 
 func HttpRequestLineTest(s *Http1Suite) {
@@ -2842,27 +3889,56 @@ func HttpInvalidTargetSyntaxTest(s *Http1Suite) {
 	AssertContains(resp, "HTTP/1.1 400 Bad Request")
 }
 
+// Require the same rejection and connection close with the last field name
+// split before its colon, so duplicate detection also spans separate RX events.
+func http1RejectHeaderRequest(address, headers string) {
+	request := "GET /show/version HTTP/1.1\r\n" + headers + "\r\n"
+	lastFieldStart := strings.LastIndex(request[:len(request)-4], "\r\n") + 2
+	colon := lastFieldStart + strings.Index(request[lastFieldStart:], ":")
+	for _, split := range []int{len(request), colon} {
+		func() {
+			conn, err := net.DialTimeout("tcp", address, defaultHttpTimeout)
+			AssertNil(err)
+			defer conn.Close()
+			AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+			_, err = io.WriteString(conn, request[:split])
+			AssertNil(err)
+			if split != len(request) {
+				AssertNil(conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond)))
+				var b [1]byte
+				_, err = conn.Read(b[:])
+				timeout, ok := err.(net.Error)
+				AssertEqual(true, ok && timeout.Timeout(), "incomplete header name must wait for more data")
+				AssertNil(conn.SetReadDeadline(time.Now().Add(defaultHttpTimeout)))
+				_, err = io.WriteString(conn, request[split:])
+				AssertNil(err)
+			}
+			reader := bufio.NewReader(conn)
+			response, err := http.ReadResponse(reader, nil)
+			AssertNil(err)
+			defer response.Body.Close()
+			AssertHttpStatus(response, http.StatusBadRequest)
+			_, err = io.Copy(io.Discard, response.Body)
+			AssertNil(err)
+			_, err = reader.ReadByte()
+			AssertEqual(io.EOF, err, "invalid header must close the connection")
+		}()
+	}
+}
+
 func HttpInvalidContentLengthTest(s *Http1Suite) {
 	vpp := s.Containers.Vpp.VppInstance
 	serverAddress := s.VppAddr() + ":" + s.Ports.Http
 	vpp.Vppctl("http cli server uri http://" + serverAddress)
 
-	resp, err := TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nContent-Length:\r\n\r\n")
-	AssertNil(err, fmt.Sprint(err))
-	AssertContains(resp, "HTTP/1.1 400 Bad Request", "Content-Length value must be present")
-
-	resp, err = TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nContent-Length: \r\n\r\n")
-	AssertNil(err, fmt.Sprint(err))
-	AssertContains(resp, "HTTP/1.1 400 Bad Request", "Content-Length value must be present")
-
-	resp, err = TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nContent-Length: a\r\n\r\n")
-	AssertNil(err, fmt.Sprint(err))
-	AssertContains(resp, "HTTP/1.1 400 Bad Request",
-		"Content-Length value other than digit not allowed")
-
-	resp, err = TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nContent-Length: 111111111111111111111111111111111111111111111111\r\n\r\n")
-	AssertNil(err, fmt.Sprint(err))
-	AssertContains(resp, "HTTP/1.1 400 Bad Request", "Content-Length value exceeded U64_MAX")
+	for _, value := range []string{"", " \t ", "a", "111111111111111111111111111111111111111111111111"} {
+		By(fmt.Sprintf("invalid Content-Length %q", value))
+		http1RejectHeaderRequest(serverAddress, "Host: example.com\r\nContent-Length: "+value+"\r\n")
+	}
+	for _, values := range [][2]string{{"0", ""}, {"", "0"}, {"0", "0"}, {"0", "1"}, {"", ""}} {
+		By(fmt.Sprintf("duplicate Content-Length %q", values))
+		http1RejectHeaderRequest(serverAddress, "Host: example.com\r\nContent-Length: "+values[0]+"\r\ncOnTeNt-LeNgTh: "+values[1]+"\r\n")
+	}
 }
 
 func HttpContentLengthTest(s *Http1Suite) {
@@ -2955,7 +4031,7 @@ func HttpMethodNotImplementedTest(s *Http1Suite) {
 	vpp.Vppctl("http cli server uri http://" + serverAddress)
 
 	client := NewHttpClient(defaultHttpTimeout, false)
-	req, err := http.NewRequest("OPTIONS", "http://"+serverAddress+"/show/version", nil)
+	req, err := http.NewRequest("X-EXTENSION", "http://"+serverAddress+"/show/version", nil)
 	AssertNil(err, fmt.Sprint(err))
 	resp, err := client.Do(req)
 	AssertNil(err, fmt.Sprint(err))
@@ -2982,18 +4058,37 @@ func HttpUriDecodeTest(s *Http1Suite) {
 	vpp.Vppctl("http cli server uri http://" + serverAddress)
 
 	client := NewHttpClient(defaultHttpTimeout, false)
-	req, err := http.NewRequest("GET", "http://"+serverAddress+"/sh%6fw%20versio%6E%20verbose", nil)
-	AssertNil(err, fmt.Sprint(err))
-	resp, err := client.Do(req)
-	AssertNil(err, fmt.Sprint(err))
-	defer resp.Body.Close()
-	Log(DumpHttpResp(resp, true))
-	AssertHttpStatus(resp, 200)
-	data, err := io.ReadAll(resp.Body)
-	AssertNil(err, fmt.Sprint(err))
-	AssertNotContains(string(data), "unknown input")
-	AssertContains(string(data), "Compiler")
-	AssertHttpHeaderWithValue(resp, "Content-Type", "text/html")
+	for _, tc := range []struct {
+		path, want string
+	}{
+		{"/show/version/verbose", "Compiler"},
+		{"/sh%6fw%20versio%6E%20verbose", "Compiler"},
+		{"/sh%6fw//versio%6E/verbose/", "Compiler"},
+		{"/show%2Fversion/verbose", "unknown input"},
+		{"/echo/left%2fright/next", "left/right next"},
+		{"/echo/left%252Fright/next", "left%2Fright next"},
+	} {
+		resp, err := client.Get("http://" + serverAddress + tc.path)
+		AssertNil(err, tc.path)
+		AssertHttpStatus(resp, http.StatusOK, tc.path)
+		AssertHttpHeaderWithValue(resp, "Content-Type", "text/html", tc.path)
+		data, err := io.ReadAll(resp.Body)
+		AssertNil(resp.Body.Close(), tc.path)
+		AssertNil(err, tc.path)
+		AssertContains(string(data), tc.want, tc.path)
+	}
+}
+
+func http1ReadTargetHeaders(address, method, target string) *http.Response {
+	conn, err := net.DialTimeout("tcp", address, defaultHttpTimeout)
+	AssertNil(err, target)
+	defer conn.Close()
+	AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+	_, err = fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\n\r\n", method, target, address)
+	AssertNil(err, target)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
+	AssertNil(err, target)
+	return resp
 }
 
 func HttpAbsoluteFormUriTest(s *Http1Suite) {
@@ -3001,15 +4096,55 @@ func HttpAbsoluteFormUriTest(s *Http1Suite) {
 	serverAddress := s.VppAddr() + ":" + s.Ports.Http
 	vpp.Vppctl("http cli server uri http://" + serverAddress)
 
-	resp, err := TcpSendReceive(serverAddress, "GET http://"+serverAddress+"/show/version HTTP/1.1\r\nHost: "+serverAddress+"\r\n\r\n")
-	AssertNil(err, fmt.Sprint(err))
-	AssertContains(resp, "HTTP/1.1 200 OK")
+	for _, requestLine := range []string{
+		"GET http://" + serverAddress + "/show/version",
+		"GET http://" + serverAddress + "/show%20version?q=a%2Fb/?",
+		"GET hTtPs://[::1]:443/show/version",
+		"OPTIONS http://a",
+		"OPTIONS http://a/",
+		"OPTIONS http://a/?",
+		"OPTIONS http://a?q=a/b",
+		"OPTIONS HTTP://%65xample.com",
+		"OPTIONS https://[::1]:443",
+	} {
+		method, target, _ := strings.Cut(requestLine, " ")
+		resp := http1ReadTargetHeaders(serverAddress, method, target)
+		AssertHttpStatus(resp, http.StatusOK, requestLine)
+	}
+	// The CLI server ignores the authority and query, so the transport must reject these.
+	for _, target := range []string{
+		"/show/version?q=%", "http://a/show/version?q=%", "http://a?q=%",
+		"http://example%", "http://example%/", "http://example:bad", "http://[::1",
+	} {
+		resp := http1ReadTargetHeaders(serverAddress, "OPTIONS", target)
+		AssertHttpStatus(resp, http.StatusBadRequest, target)
+		AssertEqual(true, resp.Close, target)
+	}
+
+	for _, target := range []string{"http:443", "https:80", "[::1]:443"} {
+		resp := http1ReadTargetHeaders(serverAddress, "CONNECT", target)
+		// The CLI's Allow header confirms the request reached the application.
+		AssertHttpStatus(resp, http.StatusMethodNotAllowed, target)
+		AssertHttpHeaderWithValue(resp, "Allow", "GET, HEAD, OPTIONS", target)
+	}
+
+	for _, target := range []string{"http:443x", "https:", "example.com:65536", "[::1]:443?x=1"} {
+		resp := http1ReadTargetHeaders(serverAddress, "CONNECT", target)
+		AssertHttpStatus(resp, http.StatusBadRequest, target)
+		AssertEqual(true, resp.Close, target)
+	}
 }
 
 func HttpInvalidAuthorityFormUriTest(s *Http1Suite) {
 	vpp := s.Containers.Vpp.VppInstance
 	serverAddress := s.VppAddr() + ":" + s.Ports.Http
 	vpp.Vppctl("test proxy server fifo-size 512k server-uri http://%s", serverAddress)
+
+	for _, target := range []string{"1.2.3.4", "1.2.3.4:", "[dead:beef::1234]", "[dead:beef::1234]:"} {
+		resp, err := TcpSendReceive(serverAddress, "CONNECT "+target+" HTTP/1.1\r\nHost: example.com\r\n\r\n")
+		AssertNil(err, fmt.Sprint(err))
+		AssertContains(resp, "HTTP/1.1 400 Bad Request", "CONNECT requires an explicit port in "+target)
+	}
 
 	resp, err := TcpSendReceive(serverAddress, "CONNECT 1.2.3.4:80a HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
@@ -3042,6 +4177,49 @@ func HttpInvalidAuthorityFormUriTest(s *Http1Suite) {
 	resp, err = TcpSendReceive(serverAddress, "CONNECT example.org:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request", "name resolution not supported")
+}
+
+func HttpConnectUdpDraft03TargetTest(s *Http1Suite) {
+	vpp := s.Containers.Vpp.VppInstance
+	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
+	Log(vpp.Vppctl("test proxy server enable-masque-draft-03 fifo-size 512k server-uri http://%s", address))
+	upstream := StartUdpEchoServer(s.HostAddr(), 0)
+	defer upstream.Close()
+	authority := upstream.LocalAddr().String()
+
+	for _, target := range []string{"http://" + authority + "/", "https://" + authority + "/", "/tunnel",
+		"masque://" + authority + "/extra", "masque://" + authority + "/?q=1", "masque://" + s.HostAddr() + "/"} {
+		resp := http1ReadTargetHeaders(address, "CONNECT-UDP", target)
+		AssertHttpStatus(resp, http.StatusBadRequest, target)
+		AssertEqual(true, resp.Close, target)
+	}
+
+	conn, err := net.DialTimeout("tcp", address, defaultHttpTimeout)
+	AssertNil(err)
+	defer conn.Close()
+	AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+	_, err = fmt.Fprintf(conn, "CONNECT-UDP masque://%s/ HTTP/1.1\r\nHost: %s\r\n\r\n", authority, address)
+	AssertNil(err)
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: "CONNECT-UDP"})
+	AssertNil(err)
+	defer resp.Body.Close()
+	AssertHttpStatus(resp, http.StatusSwitchingProtocols)
+
+	// Draft-03 DATAGRAM capsules contain the UDP payload without a context ID.
+	const payload = "draft-03 echo"
+	const datagramCapsule http3.CapsuleType = 0
+	var capsule bytes.Buffer
+	AssertNil(http3.WriteCapsule(&capsule, datagramCapsule, []byte(payload)))
+	AssertNil(conn.SetDeadline(time.Now().Add(defaultHttpTimeout)))
+	_, err = conn.Write(capsule.Bytes())
+	AssertNil(err)
+	capsuleType, echoed, err := http3.NewCapsuleParser(reader).Next()
+	AssertNil(err)
+	AssertEqual(datagramCapsule, capsuleType)
+	data, err := io.ReadAll(echoed)
+	AssertNil(err)
+	AssertEqual(payload, string(data))
 }
 
 func HttpHeadersTest(s *Http1Suite) {
@@ -3121,6 +4299,10 @@ func HttpMissingHostHeaderTest(s *Http1Suite) {
 	resp, err := TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nhOsT: "+serverAddress+"\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 200 OK")
+	for _, values := range [][2]string{{serverAddress, ""}, {"", serverAddress}, {serverAddress, serverAddress}, {serverAddress, "other.example"}, {"", ""}} {
+		By(fmt.Sprintf("duplicate Host %q", values))
+		http1RejectHeaderRequest(serverAddress, "Host: "+values[0]+"\r\nhOsT: "+values[1]+"\r\n")
+	}
 }
 
 func HttpInvalidHeadersTest(s *Http1Suite) {
@@ -3148,13 +4330,17 @@ func HttpInvalidHeadersTest(s *Http1Suite) {
 	AssertNil(err, fmt.Sprint(err))
 	AssertContains(resp, "HTTP/1.1 400 Bad Request", "invalid field line end not allowed")
 
-	resp, err = TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nHost:"+serverAddress+"\r\nUser-Agent:\r\n\r\n")
-	AssertNil(err, fmt.Sprint(err))
-	AssertContains(resp, "HTTP/1.1 400 Bad Request", "empty field value not allowed")
+	for _, value := range []string{"", "   "} {
+		request := "GET /show/version HTTP/1.1\r\nHost:" + serverAddress +
+			"\r\nX-Empty: " + value + "\r\n\r\n"
+		resp, err = TcpSendReceive(serverAddress, request)
+		AssertNil(err, fmt.Sprint(err))
+		AssertContains(resp, "HTTP/1.1 200 OK", "empty ordinary field value should reach the application")
+	}
 
-	resp, err = TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nHost:"+serverAddress+"\r\nUser-Agent:    \r\n\r\n")
+	resp, err = TcpSendReceive(serverAddress, "GET /show/version HTTP/1.1\r\nHost:\r\n\r\n")
 	AssertNil(err, fmt.Sprint(err))
-	AssertContains(resp, "HTTP/1.1 400 Bad Request", "empty field value not allowed")
+	AssertContains(resp, "HTTP/1.1 400 Bad Request", "empty Host value remains invalid")
 }
 
 func HeaderServerTest(s *Http1Suite) {
@@ -3204,7 +4390,7 @@ func HttpConnTimeoutTest(s *Http1Suite) {
 	AssertMatchError(err, io.EOF, "connection not closed by server")
 	o := vpp.Vppctl("show http stats")
 	Log(o)
-	AssertContains(o, "1 connections timeout")
+	AssertEqual(1, httpConnectionStatTotal(o, "connections timeout"))
 }
 
 // Cover the request-line substates and retained HTTP/2 magic as well as headers
@@ -3239,37 +4425,49 @@ func HttpIncompleteHeadersTimeoutTest(s *Http1Suite) {
 	address := net.JoinHostPort(s.VppAddr(), s.Ports.Http)
 	vpp.Vppctl("http static server uri tcp://%s url-handlers keepalive-timeout 2", address)
 	partials := http1PartialRequestPrefixes
-	for _, partial := range partials {
+	type readResult struct {
+		bytes int
+		err   error
+	}
+	results := make([]readResult, len(partials))
+	var pending sync.WaitGroup
+	defer pending.Wait() // The deferred connection closes unblock reads on failure.
+	for i, partial := range partials {
 		Log("Checking inactivity timeout for partial request %q", partial)
 		conn, err := net.DialTimeout("tcp", address, defaultHttpTimeout)
 		AssertNil(err)
-		func() {
-			defer conn.Close()
-			AssertNil(conn.SetWriteDeadline(time.Now().Add(defaultHttpTimeout)))
-			n, err := io.WriteString(conn, partial)
-			AssertNil(err)
-			AssertEqual(len(partial), n)
+		defer conn.Close()
+		AssertNil(conn.SetWriteDeadline(time.Now().Add(defaultHttpTimeout)))
+		n, err := io.WriteString(conn, partial)
+		AssertNil(err)
+		AssertEqual(len(partial), n)
 
-			// Partial input must wait for more data rather than fail immediately.
-			AssertNil(conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)))
-			var b [1]byte
-			n, err = conn.Read(b[:])
-			AssertEqual(0, n)
-			timeout, ok := err.(net.Error)
-			AssertEqual(true, ok && timeout.Timeout())
+		// Partial input must wait for more data rather than fail immediately.
+		AssertNil(conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)))
+		var b [1]byte
+		n, err = conn.Read(b[:])
+		AssertEqual(0, n)
+		timeout, ok := err.(net.Error)
+		AssertEqual(true, ok && timeout.Timeout())
+		AssertNil(conn.SetReadDeadline(time.Now().Add(defaultHttpTimeout)))
 
-			// Send nothing else. The HTTP inactivity timer must close the
-			// connection before the client's longer read deadline expires.
-			AssertNil(conn.SetReadDeadline(time.Now().Add(defaultHttpTimeout)))
-			n, err = conn.Read(b[:])
-			AssertEqual(0, n)
-			// TCP may reset on close because the partial request is still unread.
-			AssertEqual(true, errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET),
-				fmt.Sprintf("partial request was not closed by the server: %v", err))
-		}()
+		// Wait for this connection's inactivity timer while opening the next connection.
+		pending.Go(func() {
+			var reply [1]byte
+			n, err := conn.Read(reply[:])
+			results[i] = readResult{bytes: n, err: err}
+		})
+	}
+
+	pending.Wait()
+	for i, result := range results {
+		AssertEqual(0, result.bytes)
+		// TCP may reset on close because the partial request is still unread.
+		AssertEqual(true, errors.Is(result.err, io.EOF) || errors.Is(result.err, syscall.ECONNRESET),
+			fmt.Sprintf("partial request %q was not closed by the server: %v", partials[i], result.err))
 	}
 	stats := vpp.Vppctl("show http stats")
-	AssertContains(stats, fmt.Sprintf("%d connections timeout", len(partials)))
+	AssertEqual(len(partials), httpConnectionStatTotal(stats, "connections timeout"), stats)
 	AssertNotContains(stats, "connections protocol error")
 }
 
@@ -3687,16 +4885,17 @@ func HttpPartialRequestPeerResetTest(s *Http1Suite) {
 			AssertNil(conn.(*net.TCPConn).SetLinger(0))
 			AssertNil(conn.Close())
 		}()
-		expected := fmt.Sprintf("%d connections reset by peer", i+1)
 		var stats string
+		var resets int
 		for range 20 {
 			stats = vpp.Vppctl("show http stats")
-			if strings.Contains(stats, expected) {
+			resets = httpConnectionStatTotal(stats, "connections reset by peer")
+			if resets == i+1 {
 				break
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		AssertContains(stats, expected)
+		AssertEqual(i+1, resets)
 		AssertNotContains(stats, "connections accepted")
 		AssertNotContains(stats, "connections protocol error")
 	}
@@ -3786,8 +4985,16 @@ func HttpPartialRequestListenerRemovedTest(s *Http1Suite) {
 			AssertEqual(0, n)
 			timeout, ok := err.(net.Error)
 			AssertEqual(true, ok && timeout.Timeout(), fmt.Sprint(err))
-			AssertContains(vpp.Vppctl("show session verbose 2 proto http state accepting"),
-				"session: state: accepting")
+			// Earlier removals can still have a pending HTTP session. Match
+			// the accepting session to this connection's TCP session.
+			tcp := vpp.Vppctl("show session tcp %s->%s", address, conn.LocalAddr())
+			tcpID, _, found := strings.Cut(strings.TrimSpace(tcp), "][T]")
+			AssertEqual(true, found, tcp)
+			tcpID = strings.TrimPrefix(tcpID, "[")
+			thread, _, found := strings.Cut(tcpID, ":")
+			AssertEqual(true, found, tcp)
+			accepting := vpp.Vppctl("show session verbose 2 thread %s proto http state accepting", thread)
+			AssertContains(strings.Join(strings.Fields(accepting), " ")+" ", " ts "+tcpID+" ", accepting)
 
 			AssertEqual("", vpp.Vppctl("http cli server listener del uri http://%s", address))
 			AssertNotContains(vpp.Vppctl("show session verbose proto http state listening"), address)
@@ -3798,19 +5005,19 @@ func HttpPartialRequestListenerRemovedTest(s *Http1Suite) {
 			AssertEqual(0, n, "removed listener must not receive a request or send a response")
 			AssertEqual(io.EOF, err)
 		}()
-
-		// This active close retains the transport and pending app session
-		// until TCP's ten-second TIME_WAIT expires and invokes cleanup.
-		var sessions string
-		for range 75 {
-			sessions = vpp.Vppctl("show session")
-			if sessions == baseline {
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		AssertEqual(baseline, sessions, "pending transport and app sessions must be freed")
 	}
+	// Run the listener-removal cases while earlier connections are in
+	// TIME_WAIT. Once the last connection is closed, check that every TCP
+	// session and its pending HTTP session were freed.
+	var sessions string
+	for range 75 {
+		sessions = vpp.Vppctl("show session")
+		if sessions == baseline {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	AssertEqual(baseline, sessions, "pending transport and app sessions must be freed")
 	stats := vpp.Vppctl("show http stats")
 	AssertNotContains(stats, "connections accepted")
 	AssertNotContains(stats, "responses sent")
