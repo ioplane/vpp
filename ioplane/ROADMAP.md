@@ -4,8 +4,8 @@ Planned upstream contributions of the `ioplane/vpp` fork. An item enters this
 list only with a reference: an IETF RFC section, an upstream file, or a
 measurement. Order is by benefit to other VPP users, then by review cost.
 
-Baseline: upstream `242ab5bfe` (`v27.02-rc0-422`), 2026-11-11. Last update:
-2026-11-12. Maturity values
+Baseline: upstream `84d995637`, 2026-12-01. Last update:
+2026-12-02. Maturity values
 are the `state` field of the plugin's `FEATURE.yaml` at that commit.
 
 ## Status legend
@@ -22,9 +22,12 @@ are the `state` field of the plugin's `FEATURE.yaml` at that commit.
 | Item | Reference | Status |
 |---|---|---|
 | Reject inconsistent SA proposal length | RFC 7296 §3.3 | merged, 47638 |
-| CREATE_CHILD_SA only after authentication | RFC 7296 §1.3 | in review, 47639 |
-| Parallel Child SAs, rekey of the named Child | RFC 7296 §1.3.3, §2.8 | in review, 47647–47651 |
-| Delete on failed rekey install, unknown Child rekey | RFC 7296 §2.21, §2.25 | in review, 47652–47656 |
+| CREATE_CHILD_SA only after authentication | RFC 7296 §1.3 | merged, 47639 |
+| Parallel Child SAs, rekey of the named Child | RFC 7296 §1.3.3, §2.8 | merged, 47647–47651 |
+| Delete on failed rekey install, unknown Child rekey | RFC 7296 §2.21, §2.25 | merged, 47652, 47653 |
+| Release a refused rekey; close a first Child SA that cannot be installed | RFC 7296 §2.8, §2.25, §2.21.2 | in review, 47654, 47656 |
+| Answer a Child SA Delete that cannot be completed | RFC 7296 §1.4 | abandoned, 47655 |
+| IKE SA rekey by the peer keeps the Child SAs and the tunnel protection | RFC 7296 §2.8 | planned: test first |
 | USE_TRANSPORT_MODE negotiation | RFC 7296 §1.3.1 | merged, 47112 |
 | Message fragmentation | RFC 7383 | proposal, [RFC-0001](rfc/0001-ikev2-fragmentation.md) |
 | Cookie exchange under load | RFC 7296 §2.6 | planned |
@@ -69,13 +72,23 @@ are the `state` field of the plugin's `FEATURE.yaml` at that commit.
 
 | Item | Reference | Status |
 |---|---|---|
-| `strncmp_s` checks `s2` before comparing | — | in review, 47695 |
-| Defined shifts in x86 `u8x16_load_partial`; the NEON variant is open | GCC vector extension, SSE2 `psrl*` | in review, 47697 |
-| IKEv2 AUTH payload shorter than its header; notify data not freed; nonce compared over the peer's length | RFC 7296 §3.8, §3.10 | planned: confirm with tests, then fix |
+| `strncmp_s` checks `s2` before comparing | — | merged, 47695 |
+| Defined shifts in x86 `u8x16_load_partial` and `u8x16_store_partial`; the NEON variants are open | C11 6.5.7p3, GCC vector extension | in review, 47697, 48262 |
+| IKEv2 AUTH payload shorter than its header; notify data not freed; nonce compared over the peer's length | RFC 7296 §3.8, §3.10 | merged, 47757, 47762, 47761 |
 | DHCP client option parsing bounded to the packet | RFC 2132 | in review, 47514 |
-| Session layer rollback on attach, mq and detach failures | — | 47509 merged; 47516–47518, 47521 in review |
+| Session layer rollback on attach, mq and detach failures | — | merged, 47509, 47516–47518, 47521 |
 | ACL collision-list rescans bounded | — | in review, 47511 |
-| vat2 JSON read bounded and fail-closed | — | in review, 47510 |
+| vat2 JSON read bounded and fail-closed | — | abandoned, 47510: upstream rewrote the reader |
+
+## 4a. IPsec (`src/vnet/ipsec`, state: production)
+
+| Item | Reference | Status |
+|---|---|---|
+| Release resources when a tunnel protection update fails | — | merged, 47646 |
+| Return all SA ids of a tunnel protection | — | merged, 47709 |
+| Anti-replay window keeps a bitmap word on a step of 64 numbers in builds without BMI2 | RFC 4303 §3.4.3, C11 6.5.7p3 | in review, 48453 |
+| Anti-replay left bound wraps near 2^32 without ESN | RFC 4303 §3.4.3 | planned: fix and test ready |
+| Anti-replay with ESN: reference model and differential test of cases A and B | RFC 4303 Appendix A | planned |
 
 ## 5. Kubernetes dataplane
 
@@ -91,7 +104,7 @@ met its exit condition or is blocked on review.
 
 | Milestone | Content | Exit condition |
 |---|---|---|
-| M1 | Land the open changes: answer reviews, keep CI green | every open change merged or abandoned with a reason. 2026-11-12: 50 open, all Verified+1, review request sent to vpp-dev. 2026-11-17: 33 merged, 42 open, 5 abandoned |
+| M1 | Land the open changes: answer reviews, keep CI green | every open change merged or abandoned with a reason. 2026-11-12: 50 open, all Verified+1, review request sent to vpp-dev. 2026-11-17: 33 merged, 42 open, 5 abandoned. 2026-12-02: 62 merged, 14 open, 7 abandoned |
 | M2 | linux-cp nexthop objects, [RFC-0002](rfc/0002-linux-cp-nexthop-objects.md) step 1 | tests show the behaviour with `nexthop_compat_mode` 1 and 0; result posted to the maintainers. Measured 2026-11-16 and 2026-11-17, see RFC-0002; the test of mode 1 is 47816 |
 | M3 | linux-cp nexthop objects, step 2 | change on Gerrit with the test plan of RFC-0002 passing. First part on Gerrit: 47866, routes of a deleted object |
 | M4 | IKEv2 signature authentication, [RFC-0003](rfc/0003-ikev2-signature-authentication.md) | step 1 done; proposal sent to vpp-dev 2026-11-12; RSA implementation passes its tests and interoperates under a policy that forbids SHA-1. Exit: the two deviations from RFC 7427 §3 accepted or rejected by the maintainers; change on Gerrit after 47688, 47691 and 47698 merge |
